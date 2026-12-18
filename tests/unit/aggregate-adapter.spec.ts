@@ -638,12 +638,15 @@ describe('registerAggregateLlm：注册后预热目录', () => {
     const ctx = makeCtx({
       buddy: [{ id: 'deepseek-v4.1-flash', name: 'Deepseek-V4.1-Flash' }],
     }) as { llm: { registerAdapter?: unknown } }
-    // `registerAdapterIdempotent` 需要它（本用例只关心预热，不做路由断言）。
+    // ⚠️ **本 fork 的 UI 定制**：`registerAggregateLlm` 已不向 `ctx.llm` 注册 aggregate
+    // 路由（隐藏「聚合」选项），因此这里**不能再断言** `registerAdapter` 被调用 ——
+    // 那描述的正是被定制掉的行为。适配器实例仍会返回给 `modelAdapters` 供内部 RPC 使用。
+    // 该替身保留：若哪天恢复注册，本用例不需要再改结构。
     const registered: string[][] = []
     ctx.llm.registerAdapter = (providers: string[]) => { registered.push([...providers]) }
 
     const adapter = registerAggregateLlm(ctx as never, { accountPool: makePool() })
-    expect(registered).toEqual([[AGGREGATE_PROVIDER]])
+    expect(registered, '本 fork 不注册 aggregate 路由').toEqual([])
 
     // 预热是 fire-and-forget：刷一轮宏任务让它落地。
     await new Promise(resolve => setTimeout(resolve, 0))

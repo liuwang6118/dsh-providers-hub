@@ -12,7 +12,6 @@ import { codeartsImagePart, codeartsVisionModel, registerCodeArtsLlm, PROVIDER a
 import { installAnalyzeImage } from './analyze-image.js'
 import { selectPrewarmProviders, startCatalogPrewarm } from './catalog-prewarm.js'
 import { broadcastCatalogChanged } from './catalog-broadcast.js'
-import { applyProviderOrderToLlm } from './provider-order-sync.js'
 import { registerBuddyLlm } from './buddy-adapter.js'
 import { registerLobsteraiLlm } from './lobsterai-adapter.js'
 import { registerQoderLlm } from './qoder-adapter.js'

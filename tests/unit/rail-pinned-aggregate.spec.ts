@@ -18,22 +18,40 @@ const css = styles.replace(/\/\*[\s\S]*?\*\//g, '')
 
 const P = (id: string) => ({ id })
 
+/**
+ * ⚠️ **本 fork 的 UI 定制（与上游的差异点）**：隐藏「聚合（跨渠道临期优先）」渠道。
+ *
+ * 定制做在三处，缺一不可（详见 `docs/本地定制与插件逻辑总结.md` 的 A 类清单）：
+ *   1. `jet-hub.js` 的 `PROVIDERS` 过滤掉 `aggregate`；
+ *   2. `provider-toggle.js` 的 `PINNED_PROVIDER_IDS` 清空（不再置顶聚合）；
+ *   3. `aggregate-adapter.ts` 不向 `ctx.llm` 注册 aggregate 路由。
+ *
+ * 因此 rail 的**真实入参**是「已过滤掉聚合的渠道列表」，而 `PINNED_PROVIDER_IDS` 为空
+ * ⇒ `pinned` 恒为空、聚合既不在置顶块也不在任何分组里。
+ *
+ * ⚠️ 本文件原先断言的是**上游形态**（`pinned === ['aggregate']`）。那组断言描述的
+ * 正是被本 fork 定制掉的形态，于是必然红。现在钉住的是**定制后的形态** —— 若哪天
+ * 恢复聚合，这些断言会立刻变红，提醒同步改回上游版本。
+ */
+const RAIL_INPUT = PROVIDER_REGISTRY.filter((d) => d.id !== 'aggregate')
+
 describe('buildRailSections（左侧导航的分区，行为级）', () => {
   // ⚠️ 这一格挡的是「源码断言可绕」：`renderRail` 是闭包、只能靠正则验证，
   // 而 `const { pinned } = splitPinnedProviders(PROVIDERS); const channels = PROVIDERS;`
   // 这种写法能让三条源码断言全绿（实测 9 条绿）、聚合却回到了渠道组里。
-  // 把「拆分 + 分组」抽成纯函数后，这里传**真的 PROVIDERS** 进来断言。
-  it('聚合不在任何一组里（已打开 / 已关闭都不得出现它），其余渠道一个不少', () => {
-    const sections = buildRailSections(PROVIDER_REGISTRY, {})
-    expect(sections.pinned.map((p) => p.id)).toEqual(['aggregate'])
+  // 把「拆分 + 分组」抽成纯函数后，这里传**真的前提数据**进来断言。
+  it('定制后：置顶块为空，聚合既不在置顶块也不在任何一组，其余渠道一个不少', () => {
+    const sections = buildRailSections(RAIL_INPUT, {})
+    expect(sections.pinned.map((p) => p.id), '本 fork 清空了 PINNED_PROVIDER_IDS').toEqual([])
     const groupIds = [...sections.open, ...sections.closed].map((p) => p.id)
     expect(groupIds).not.toContain('aggregate')
+    expect(groupIds).toHaveLength(RAIL_INPUT.length)
     expect(groupIds).toHaveLength(PROVIDER_REGISTRY.length - 1)
   })
 
   it('状态缺失（statuses === null）时只把普通渠道交给列表', () => {
-    const sections = buildRailSections(PROVIDER_REGISTRY, null)
-    expect(sections.pinned.map((p) => p.id)).toEqual(['aggregate'])
+    const sections = buildRailSections(RAIL_INPUT, null)
+    expect(sections.pinned.map((p) => p.id)).toEqual([])
     expect(sections.channels.map((p) => p.id)).not.toContain('aggregate')
     expect(sections.open).toEqual([])
     expect(sections.closed).toEqual([])
@@ -41,23 +59,25 @@ describe('buildRailSections（左侧导航的分区，行为级）', () => {
 })
 
 describe('splitPinnedProviders（纯逻辑）', () => {
-  it('聚合被拆到置顶块，其余保持原顺序', () => {
+  it('置顶清单为空 ⇒ 全部按原顺序进入渠道，不做任何拆分', () => {
     const list = [P('codearts'), P('buddy'), P('aggregate'), P('qoder')]
     const { pinned, channels } = splitPinnedProviders(list)
-    expect(pinned.map((p) => p.id)).toEqual(['aggregate'])
-    expect(channels.map((p) => p.id)).toEqual(['codearts', 'buddy', 'qoder'])
+    expect(pinned).toEqual([])
+    expect(channels.map((p) => p.id)).toEqual(['codearts', 'buddy', 'aggregate', 'qoder'])
   })
 
-  it('分组与计数只作用于普通渠道（不再把聚合算成一个渠道）', () => {
+  it('分组与计数作用于全部渠道（定制后聚合不特殊对待）', () => {
     const { channels } = splitPinnedProviders([P('codearts'), P('aggregate'), P('trae')])
     const { open, closed } = groupProviders(channels, { trae: { closed: true } })
-    expect(open.map((p) => p.id)).toEqual(['codearts'])
+    expect(open.map((p) => p.id)).toEqual(['codearts', 'aggregate'])
     expect(closed.map((p) => p.id)).toEqual(['trae'])
   })
 
   it('入参异常时不抛', () => {
     expect(splitPinnedProviders(null as never)).toEqual({ pinned: [], channels: [] })
-    expect(splitPinnedProviders([null, P('aggregate')] as never).pinned).toHaveLength(1)
+    // 未知条目（`null`）归入 channels（不改写、不过滤），不写进 pinned。
+    expect(splitPinnedProviders([null, P('aggregate')] as never).pinned).toHaveLength(0)
+    expect(splitPinnedProviders([null, P('aggregate')] as never).channels).toHaveLength(2)
   })
 
   it('置顶清单里的 id 都真实存在，且都不是普通渠道（channel: false）', () => {
@@ -66,7 +86,7 @@ describe('splitPinnedProviders（纯逻辑）', () => {
       expect(descriptor, `${id} 必须在注册表里`).toBeDefined()
       expect(descriptor?.channel, `${id} 必须登记为 channel: false`).toBe(false)
     }
-    expect(isPinnedProvider('aggregate')).toBe(true)
+    expect(isPinnedProvider('aggregate'), '本 fork 不再置顶聚合').toBe(false)
     expect(isPinnedProvider('codearts')).toBe(false)
   })
 })

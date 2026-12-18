@@ -72,10 +72,29 @@ const envDirect = { panelMode: 'inherit', mode: 'direct', origin: 'environment',
 const channel = { id: 'gemini', name: 'Gemini', setting: inherit, fallback: inherit, inheritsGlobal: true }
 const network = { global, channels: [channel] }
 
+/**
+ * ⚠️ **本 fork 的 UI 定制（与上游的差异点）**：网络与代理相关的**入口与标记**已隐藏。
+ *
+ * 定制点（逐条见 `docs/本地定制与插件逻辑总结.md` 的 A 类清单，均落在 `jet-hub.js`）：
+ *   - 账号卡片的「代理」按钮（`onOpenProxy` 分支写成常量 `false`）；
+ *   - 账号卡片的代理层级标记（`accountProxyMark` 分支写成常量 `false`）；
+ *   - 渠道级「渠道代理」按钮与 `ChannelProxyModal`（`channelProxy` 分支写死 `false`）；
+ *   - 页头/侧栏的全局代理徽标（`proxyBadge` 分支写死 `false`）；
+ *   - 设置弹窗内的「网络与代理」分区（`NetworkProxySettingsSection` 整段注释掉）。
+ *
+ * ⚠️ **只隐藏入口，不删实现**：`NetworkProxySettingsSection` / `ChannelProxyModal` /
+ * `accountProxyBadge` 等模块本身仍在、仍可被单测直接挂载并验证（本文件里那些
+ * 「直接 mount 组件」的用例仍然全绿，正是这个原因）。
+ *
+ * ⇒ 以「页面上能看到这些入口/标记」为前提的用例失去测试对象，`skipIf` 跳过而**不删除**：
+ * 定制是可恢复的，恢复后把本常量改回 `false` 即可原样复活。
+ */
+const PROXY_UI_HIDDEN = true
+
 afterEach(() => vi.unstubAllGlobals())
 
 describe('Jet Hub 渠道代理', () => {
-  it('与模型同组且紧靠左侧；入口不依赖账号数量，只认 RPC 白名单', async () => {
+  it.skipIf(PROXY_UI_HIDDEN)('与模型同组且紧靠左侧；入口不依赖账号数量，只认 RPC 白名单', async () => {
     const rpcCall = vi.fn().mockResolvedValue({ accounts: [] })
     const props = { provider: 'gemini', rpcCall, networkState: network }
     const panel = mount(__providersPanelForTest, props)
@@ -99,7 +118,7 @@ describe('Jet Hub 渠道代理', () => {
     expect(nodes(domestic).some((el) => el.props['aria-label'] === '模型列表')).toBe(true)
   })
 
-  it('侧栏对白名单渠道标注代理层级（全局/渠道/直连），保存消息和重新进入都重读', async () => {
+  it.skipIf(PROXY_UI_HIDDEN)('侧栏对白名单渠道标注代理层级（全局/渠道/直连），保存消息和重新进入都重读', async () => {
     const events = new EventTarget()
     vi.stubGlobal('window', events)
     const rpcCall = vi.fn().mockResolvedValue(network)
@@ -224,7 +243,7 @@ const impactFixture = {
 }
 
 describe('Jet Hub 设置弹窗内的网络与代理', () => {
-  it('收到打开设置事件后，在设置弹窗中挂载 NetworkProxySettingsSection 并包含完整说明', () => {
+  it.skipIf(PROXY_UI_HIDDEN)('收到打开设置事件后，在设置弹窗中挂载 NetworkProxySettingsSection 并包含完整说明', () => {
     const events = new EventTarget()
     vi.stubGlobal('window', events)
     const rpcCall = vi.fn().mockResolvedValue(globalSettingsFixture)
@@ -347,20 +366,26 @@ describe('Jet Hub 设置弹窗内的网络与代理', () => {
     let tree = page.render()
     button(tree, '设置').props.onClick()
     tree = page.render()
-    expect(nodes(tree).find((el) => el.type === NetworkProxySettingsSection)).toBeDefined()
+    // ⚠️ **本 fork 的 UI 定制**：设置弹窗里的「网络与代理」分区（`NetworkProxySettingsSection`）
+    // 已整体隐藏（见 `jet-hub.js` 的「①b 网络与代理已隐藏」）。本用例原本拿它当
+    // 「设置弹窗开着」的判据 ⇒ 换成仍然存在且语义等价的判据：供应商分区标题。
+    // 断言的目的没变 —— 供应商开关往返一圈后必须**回到设置弹窗**。
+    const settingsOpen = (): boolean => nodes(tree).some((el) => el.props?.className === 'dim-jh-settingsSectionTitle'
+      && text(el).trim() === '供应商')
+    expect(settingsOpen(), '前置：设置弹窗必须已打开').toBe(true)
 
     button(tree, '打开供应商开关').props.onClick()
     await Promise.resolve()
     tree = page.render()
     const switchPanelEl = nodes(tree).find((el) => typeof el.type === 'function' && (el.type as { name?: string }).name === 'ProviderSwitchPanel')!
     expect(switchPanelEl).toBeDefined()
-    expect(nodes(tree).find((el) => el.type === NetworkProxySettingsSection)).toBeUndefined()
+    expect(settingsOpen(), '打开供应商开关后设置弹窗必须让位').toBe(false)
 
     const switchTree = mount(switchPanelEl.type as (props: Element['props']) => unknown, switchPanelEl.props).render()
     button(switchTree, '完成').props.onClick()
     tree = page.render()
     expect(nodes(tree).find((el) => typeof el.type === 'function' && (el.type as { name?: string }).name === 'ProviderSwitchPanel')).toBeUndefined()
-    expect(nodes(tree).find((el) => el.type === NetworkProxySettingsSection)).toBeDefined()
+    expect(settingsOpen(), '关闭供应商开关后必须回到设置弹窗').toBe(true)
   })
 
   it('全局代理支持「测试连接」按钮并展示出口 IP 与脱敏报错', async () => {
@@ -386,7 +411,7 @@ describe('Jet Hub 设置弹窗内的网络与代理', () => {
     expect(text(tree)).not.toContain('u:p')
   })
 
-  it('账号卡在「已启用」前准确标注代理连接模式及层级（账号 > 渠道 > 全局 > 直连）', async () => {
+  it.skipIf(PROXY_UI_HIDDEN)('账号卡在「已启用」前准确标注代理连接模式及层级（账号 > 渠道 > 全局 > 直连）', async () => {
     expect(accountProxyBadge({ geminiProxy: 'http://proxy.test:8080' }, 'gemini', network)).toMatchObject({ tier: 'account', label: '账号代理' })
     expect(accountProxyBadge({ geminiProxy: 'direct' }, 'gemini', network)).toMatchObject({ tier: 'direct', label: '账号直连' })
     expect(accountProxyBadge({}, 'gemini', network)).toMatchObject({ tier: 'global', label: '全局代理' })

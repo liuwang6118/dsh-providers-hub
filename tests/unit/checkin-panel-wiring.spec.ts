@@ -254,6 +254,23 @@ function railAction(label: string): AnyNode {
 }
 
 /**
+ * ⚠️ **本 fork 的 UI 定制（与上游的差异点）**：底部操作行的「网关」入口已隐藏。
+ *
+ * `plugin-src/client/jet-hub.js` 里该按钮整段被替换为「网关入口已隐藏（UI 定制）」，
+ * 且 `showGateway` 的分支被写成常量 `false`（网关面板不再挂载）。
+ * 详见 `docs/本地定制与插件逻辑总结.md` 的 A 类（产品取舍型定制）清单。
+ *
+ * ⇒ 本文件中所有以「底部有『网关』按钮」为**前提**的用例都失去测试对象
+ *（`railAction('网关')` 找不到节点，会先在辅助函数里失败）。
+ * 它们用 `skipIf` 跳过而**不是删除**：定制的实现方式是「注释/常量 false」，
+ * 意在可恢复 —— 一旦恢复网关入口，把本常量改回 `false` 即可原样复活这些用例。
+ *
+ * ⚠️ 不要把它们改成「断言网关按钮不存在」：那会让「定制」与「真实缺陷（按钮丢了）」
+ * 变成同一种绿色，而这批用例当初正是为抓「入口点了没反应」的真回归写的。
+ */
+const RAIL_GATEWAY_HIDDEN = true
+
+/**
  * 打开设置弹窗 → 把第一个时刻改成 `nextTime` → 用指定方式关闭。
  *
  * ⚠️ 2026-11-05 侧边栏重构后，「定时签到」不再是页头下方的下拉卡
@@ -527,7 +544,7 @@ describe('定时签到面板：关闭即保存（接线层，行为级）', { ti
    * 执行（无论成功还是失败 —— 失败时面板留着、但目标弹窗还是要打开，
    * 否则用户会以为按钮坏了）。
    */
-  it('★★★ 保存进行中切「网关」⇒ 保存完成后必须真的打开（不得静默无反应）', async () => {
+  it.skipIf(RAIL_GATEWAY_HIDDEN)('★★★ 保存进行中切「网关」⇒ 保存完成后必须真的打开（不得静默无反应）', async () => {
     page = (await import('../../plugin-src/client/jet-hub.js') as unknown as { JetHubPage: (p: unknown) => unknown }).JetHubPage
     const { calls, rpcCall } = makeRpc()
     let release: (() => void) | undefined
@@ -580,7 +597,7 @@ describe('定时签到面板：关闭即保存（接线层，行为级）', { ti
    * （覆盖成 `undefined`）⇒ 保存完成后什么都不执行 ⇒ 那次「打开网关」
    * 的意图**永久丢失**，而界面上看不出任何异常。
    */
-  it('★★★ 排队期间再点「完成」⇒ 不得覆盖「网关」的排队回调', async () => {
+  it.skipIf(RAIL_GATEWAY_HIDDEN)('★★★ 排队期间再点「完成」⇒ 不得覆盖「网关」的排队回调', async () => {
     page = (await import('../../plugin-src/client/jet-hub.js') as unknown as { JetHubPage: (p: unknown) => unknown }).JetHubPage
     const { calls, rpcCall } = makeRpc()
     let release: (() => void) | undefined
@@ -671,7 +688,7 @@ describe('定时签到面板：关闭即保存（接线层，行为级）', { ti
       return findAll((node) => (node.type as { name?: string } | undefined)?.name === panelName).length
     }
 
-    it('★★★ 点「网关」必须打开网关弹窗（onClosed 丢失时这里是 0）', async () => {
+    it.skipIf(RAIL_GATEWAY_HIDDEN)('★★★ 点「网关」必须打开网关弹窗（onClosed 丢失时这里是 0）', async () => {
       expect(await clickAndFindPanel('网关', 'GatewayPanel'),
         '「网关」按钮的回调没有被调用 ⇒ closeSettings 丢了 onClosed 参数').toBe(1)
     })
@@ -837,7 +854,7 @@ describe('定时签到面板：关闭即保存（接线层，行为级）', { ti
         .toBe(false)
     })
 
-    it('★★★ 设置弹窗开着时点「网关」⇒ 设置必须真的关掉（出口① 的 setShowSettings 不能被删）', async () => {
+    it.skipIf(RAIL_GATEWAY_HIDDEN)('★★★ 设置弹窗开着时点「网关」⇒ 设置必须真的关掉（出口① 的 setShowSettings 不能被删）', async () => {
       // ⚠️⚠️ 2026-11-06 十一审（审查员 A10 变异）。
       //
       // 上面那条「点「网关」」用例**根本没打开设置弹窗** ⇒ 出口① 里的
@@ -862,7 +879,7 @@ describe('定时签到面板：关闭即保存（接线层，行为级）', { ti
         '网关弹窗必须打开').toBe(1)
     })
 
-    it('★★★ 保存失败过之后再点「网关」⇒ 必须能打开（出口③ 的 onClosed 不能被删）', async () => {
+    it.skipIf(RAIL_GATEWAY_HIDDEN)('★★★ 保存失败过之后再点「网关」⇒ 必须能打开（出口③ 的 onClosed 不能被删）', async () => {
       // ⚠️⚠️ 2026-11-06 十一审（审查员 A05 变异）。
       //
       // 出口③ 是「上次保存失败过」分支：直接关 + 执行回调，**不重试保存**。
@@ -896,7 +913,7 @@ describe('定时签到面板：关闭即保存（接线层，行为级）', { ti
         '★★★ 保存失败过之后点「网关」必须能打开（出口③ 的 onClosed 不能被删）').toBe(1)
     })
 
-    it('★★★ 保存进行中切「网关」+ 保存**失败** ⇒ 网关不得打开（出口④ 的 pending 必须在 if 里）', async () => {
+    it.skipIf(RAIL_GATEWAY_HIDDEN)('★★★ 保存进行中切「网关」+ 保存**失败** ⇒ 网关不得打开（出口④ 的 pending 必须在 if 里）', async () => {
       // ⚠️⚠️ 2026-11-06 十一审（审查员 A08 变异）。
       //
       // 出口④ 的 `.then((okSaved) => { … if (okSaved) { …; pending?.(); } else { … } })`
@@ -1160,7 +1177,7 @@ describe('底部操作行的「网关」按钮：运行态圆点必须接上（2
     return textsIn([gateway]).join('')
   }
 
-  it('★★ 网关正在运行 ⇒ 底部按钮必须显示「网关 ●」（圆点不得丢）', async () => {
+  it.skipIf(RAIL_GATEWAY_HIDDEN)('★★ 网关正在运行 ⇒ 底部按钮必须显示「网关 ●」（圆点不得丢）', async () => {
     page = (await import('../../plugin-src/client/jet-hub.js') as unknown as { JetHubPage: (p: unknown) => unknown }).JetHubPage
     const rpcCall = async (method: string): Promise<unknown> => {
       // 只关心网关；其余一律给空壳（本用例不看它们）。
@@ -1174,7 +1191,7 @@ describe('底部操作行的「网关」按钮：运行态圆点必须接上（2
     expect(railGatewayText(), '★★ 网关运行中时底部按钮必须带圆点（否则用户看不出它开着）').toContain('●')
   })
 
-  it('★ 反向对照：网关没在运行 ⇒ 不得凭空画出圆点', async () => {
+  it.skipIf(RAIL_GATEWAY_HIDDEN)('★ 反向对照：网关没在运行 ⇒ 不得凭空画出圆点', async () => {
     page = (await import('../../plugin-src/client/jet-hub.js') as unknown as { JetHubPage: (p: unknown) => unknown }).JetHubPage
     const rpcCall = async (method: string): Promise<unknown> => {
       if (method === 'gateway.getEnabled') return { running: false }

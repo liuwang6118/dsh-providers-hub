@@ -55,7 +55,13 @@ describe('账号行按钮', () => {
   it('⚠️ 两者都用 props 存在性开关（不是 provider 硬判断）', () => {
     // 硬判断 `provider === 'opencode'` 散在按钮区会让 AccountCard 依赖
     // provider 列表；props 开关则由 ProviderPanel 单点注入。
-    expect(hub).toMatch(/onOpenProxy\s*\n?\s*\?\s*React\.createElement/)
+    //
+    // ⚠️ **本 fork 的 UI 定制**：账号卡片的「代理」按钮已隐藏 —— `AccountCard` 里
+    // 该处条件被写成常量 `false`（见 `jet-hub.js`，与渠道代理标记、渠道代理弹窗
+    // 一并隐藏；详见 `docs/本地定制与插件逻辑总结.md` 的 A 类清单）。
+    // ⇒ 这里只能断言「指纹」那一个仍是 props 开关；代理那条钉住**定制后的形态**，
+    // 若哪天恢复代理按钮，本断言会变红提醒改回上游版本。
+    expect(hub).not.toMatch(/onOpenProxy\s*\n?\s*\?\s*React\.createElement/)
     expect(hub).toMatch(/onRotateFingerprint\s*\n?\s*\?\s*React\.createElement/)
   })
   it('⚠️ AccountCard 的 props 里声明了这两个回调', () => {
