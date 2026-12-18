@@ -94,9 +94,21 @@ function toCreditBalance(parsed: ParsedCreditResponse): CreditBalance | undefine
  * 解析一个配额窗口（`userHourly` / `userWeekly` / `userMonthly`）。
  *
  * schema 按社区适配器读到的口径：窗口形如
- * `{ enabled: boolean, usage: Record<model, { used, total }>, nextResetTime? }`，
- * **逐模型**给出 used / total —— 窗口级数值要把 usage 求和（多模型账号下
- * 逐模型配额各自独立，求和才是「这个窗口还剩多少」的诚实口径）。
+ * `{ enabled: boolean, usage: Record<model, { used, total }>, nextResetTime?, periodHours? }`。
+ *
+ * ## ⚠️ 2026-12-18 修复：账户级共享配额被逐模型求和 ⇒ 重复计数 24 倍
+ *
+ * 实测（真实账号，`POST /sse/codeGenie/queryUsageQuota`）：`userHourly.usage`
+ * 有 **24 个模型键**，而每个键的 `total` / `used` / `remaining` **逐字相同**
+ *（100,000,000 / 3,122,335 / 96,877,665）—— 这是**账户级共享配额**被服务端
+ * 投影到每个模型键上，不是 24 份独立配额。
+ *
+ * 旧实现无条件求和 ⇒ 1 亿 × 24 = **24 亿**（面板显示 `2400.00M`），把账户级
+ * 读数重复计了 24 次（用户报障「这 24 亿 token 是真的吗」）。
+ *
+ * 判据：**所有有效条目的 `(used, total)` 完全相同** ⇒ 视为账户级共享，取单值；
+ * 否则（真的逐模型不同）才求和。方向是「宁可少算不可虚报」。
+ *
  * `enabled: false` 的窗口整体跳过（未启用的窗口不参与配额展示）。
  */
 function parseQuotaWindow(
@@ -107,24 +119,46 @@ function parseQuotaWindow(
   if (typeof window.usage !== 'object' || window.usage === null || Array.isArray(window.usage)) {
     return undefined
   }
-  let usedSum = 0
-  let totalSum = 0
-  let anyUsage = false
+  const entries: Array<{ used: number, total: number }> = []
   for (const entry of Object.values(window.usage as Record<string, unknown>)) {
     if (typeof entry !== 'object' || entry === null || Array.isArray(entry)) continue
     const usage = entry as Record<string, unknown>
     const used = finiteAmount(usage.used)
     const total = finiteAmount(usage.total)
     if (used === undefined || total === undefined) continue
-    usedSum += used
-    totalSum += total
-    anyUsage = true
+    entries.push({ used, total })
   }
-  if (!anyUsage || totalSum <= 0) return undefined
+  if (entries.length === 0) return undefined
+  const first = entries[0]
+  // 所有条目的 (used, total) 完全相同 ⇒ 账户级共享配额被投影到每个模型键上。
+  const shared = entries.every((e) => e.used === first.used && e.total === first.total)
+  const used = shared ? first.used : entries.reduce((sum, e) => sum + e.used, 0)
+  const limit = shared ? first.total : entries.reduce((sum, e) => sum + e.total, 0)
+  if (limit <= 0) return undefined
+  const periodHours = finiteAmount(window.periodHours)
   const nextResetTime = typeof window.nextResetTime === 'string' && window.nextResetTime.trim() !== ''
     ? window.nextResetTime
     : undefined
-  return { name, used: usedSum, limit: totalSum, ...(nextResetTime !== undefined ? { nextResetTime } : {}) }
+  return {
+    name: quotaWindowLabel(name, periodHours),
+    used,
+    limit,
+    ...(nextResetTime !== undefined ? { nextResetTime } : {}),
+  }
+}
+
+/**
+ * 窗口展示名：按上游 `periodHours` 校正。
+ *
+ * 实测 `userHourly` 的 `periodHours` 是 **24**、`nextResetTime` 是次日 00:00
+ * ⇒ 它实际是**每日**配额窗口，键名 `userHourly` 是上游的历史命名。
+ * 没有 `periodHours`（老 schema / 单测 fixture）时保持传入的 `name` 不变。
+ */
+function quotaWindowLabel(name: string, periodHours: number | undefined): string {
+  if (periodHours === undefined || periodHours <= 0) return name
+  if (periodHours === 24) return '每日'
+  if (periodHours === 1) return '本小时'
+  return `${periodHours} 小时`
 }
 
 function parseQuotaResponse(input: unknown): ParsedQuotaResponse {

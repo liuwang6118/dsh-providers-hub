@@ -1206,7 +1206,9 @@ export class AutoAdapter extends LlmAdapter {
 /** 在 ctx.llm 上注册 auto 路由（幂等，见 `llm-register-compat.ts`）。 */
 export function registerAutoLlm(ctx: Context, options: AutoAdapterOptions): AutoAdapter {
   const adapter = new AutoAdapter(ctx, options)
-  registerAdapterIdempotent(ctx.llm, [AUTO_PROVIDER], adapter, message => ctx.logger?.warn?.(message))
+  // UI 定制：隐藏「Auto（临期优先·整池）」选项 —— 不向 ctx.llm 注册 auto 路由，
+  // 模型选择器就不会出现该分组/选项；适配器实例仍返回给 modelAdapters 供内部使用。
+  // registerAdapterIdempotent(ctx.llm, [AUTO_PROVIDER], adapter, message => ctx.logger?.warn?.(message))
   return adapter
 }
 

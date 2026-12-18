@@ -85,10 +85,9 @@ export const CREDITS_CAPABILITIES = Object.freeze(creditCapabilitiesOf());
  *
  * ## 为什么需要它（真实发现）
  *
- * Loomy **不会返回限流错误**：实测今日赠送额度（每天 5000）用完后，服务端
- * 继续扣永久积分且照常返回（静默降级）。因此「重测 / 重置」这组按钮对它
- * **毫无意义** —— 重测永远测不出限流，重置也没有标记可清。
- * 用户报障：「这个 provider 好像没发现模型限流，把重置所有按钮删掉」。
+ * ⚠️ 2026-12-17 修正：原注释称「Loomy 不会返回限流错误」——该前提已不成立。
+ * Loomy 会返回 429/503、适配器会写 `modelRateLimits`、选号层也会据此拦截。
+ * 登记 `rateLimit: false` 导致「标记写进池却没有任何按钮能清掉」，现恢复 true。
  *
  * ## 为什么「未登记 = 视为有限流」（与上面的积分能力约定**相反**）
  *
@@ -101,7 +100,7 @@ export const CREDITS_CAPABILITIES = Object.freeze(creditCapabilitiesOf());
  *
  * 不是「该渠道不会限流」，而是「**该渠道的限流不由这组按钮的语义管辖**」。
  * 当前登记 `false` 的家**理由各不相同**（逐条见 registry 里各自的字段注释）：
- * - Loomy：**根本不返回限流错误** —— 重测永远测不出东西，重置没有标记可清；
+ * - （Loomy 已于 2026-12-17 退出本表 —— 它会返回限流错误并写 `modelRateLimits`）
  * - Gemini / OfficeAce：**限流是服务端配额制** —— 本地标记与重测都不改变配额本身，
  *   按钮只剩「白烧配额」与「把受限账号放回池里再撞一次」两种副作用；
  * - Accio：**根本不写 `modelRateLimits`、也不在 `probeById` 里** ——

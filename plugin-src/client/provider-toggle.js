@@ -30,7 +30,7 @@
 
 import { orderAfterDrop } from './account-order.js';
 
-export const PINNED_PROVIDER_IDS = Object.freeze(['aggregate']);
+export const PINNED_PROVIDER_IDS = Object.freeze([]);
 
 export function isPinnedProvider(id) {
   return PINNED_PROVIDER_IDS.includes(id);

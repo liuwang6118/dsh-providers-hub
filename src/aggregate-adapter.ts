@@ -4355,25 +4355,10 @@ export function registerAggregateLlm(
     ...options,
     onCatalogLanded: options.onCatalogLanded ?? (() => broadcastCatalogChanged(ctx)),
   })
-  registerAdapterIdempotent(
-    ctx.llm,
-    [AGGREGATE_PROVIDER],
-    adapter,
-    message => ctx.logger?.warn?.(message),
-    // ⚠️ **聚合必须完全不参与「失效模型」机制**（`enabled: false`：不记录、**也不过滤**）
-    // —— 真实缺陷（全分支终审 C2 + 审计轮次二补修的残留面）。
-    // 本机制是为「**编译期兜底快照**跟不上上游下架」设计的，而聚合层的目录是
-    // **动态推导**的（上游下架后下次推导自然消失）⇒ 既不需要记录，也不该被过滤。
-    // ① 记录的危害：观察到的是 `aggregate` + **虚拟键**（实测），于是「某一个渠道
-    //    没有该 realId」被记成「**整个规范模型**失效」，而它在其余渠道上完全可用；
-    //    且恢复入口 `model.clearDead` 的 UI 在设置页 provider 面板里，而客户端
-    //    `PROVIDERS` **没有 `aggregate`** ⇒ **没有任何 UI 能恢复**。
-    // ② 过滤的危害（补修的那半）：初版只跳过记录、仍保留过滤 ⇒ 若表里**已有**
-    //    旧版本写下的 `aggregate` 记录（C2 修复前跑过一次就会有），虚拟模型**仍被
-    //    隐藏**且同样无 UI 可恢复。实测探针：预置 `aggregate/m1` 后经真实装配的
-    //    `listModels` 只返回 `['auto','m2']`（`m1` 被隐藏）。
-    { enabled: false },
-  )
+  // UI 定制：隐藏「聚合（跨渠道临期优先）」选项 —— 不向 ctx.llm 注册 aggregate 路由，
+  // 模型选择器就不会出现聚合分组；适配器实例仍返回给 modelAdapters 供内部 RPC 使用。
+  // registerAdapterIdempotent(ctx.llm, [AGGREGATE_PROVIDER], adapter, message => ctx.logger?.warn?.(message),
+  //     { enabled: false })
   // ⚠️ **注册后主动预热一次目录**（fire-and-forget，不阻塞注册）。
   //
   // 为什么必须预热：`listAllModels()` 被契约要求是**同步**方法，只能读上一次

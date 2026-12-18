@@ -340,11 +340,14 @@ describe('从 registry 派生的能力表与既有断言逐条相等', () => {
     ])
   })
 
-  it('rateLimit === false 恰好是 11 家（magicrewintl 2026-11-01 加入；codely 2026-10-20 接线后退出；deveco 2026-12-12 加入）', () => {
+  it('rateLimit === false 恰好是 10 家（loomy 2026-12-17 修正后退出；magicrewintl 2026-11-01 加入；codely 2026-10-20 接线后退出；deveco 2026-12-12 加入）', () => {
     const off = PROVIDER_REGISTRY.filter((d) => d.rateLimit === false)
       .map((d) => d.id).sort()
     // ⚠️ **理由各不相同**（见 registry 里各自的字段注释）：
-    // - loomy：根本不返回限流错误（静默降级扣永久积分）；
+    // - ⚠️ 2026-12-17 修正：**loomy 已退出本表** —— 原理由「根本不返回限流错误」
+    //   早已不成立：Loomy 会返回 429/503、适配器会写 `modelRateLimits`、
+    //   选号层也会据此拦截。`rateLimit: false` 会让标记写进池却无按钮可清，
+    //   现恢复 `rateLimit: true`（`probeById.loomy` 已登记，按钮可用）。
     // - gemini / officeace：限流是服务端配额窗口制，本地标记与重测都不改变配额；
     // - astudio（**本 fork**）：**不写 `modelRateLimits` 且不在 `probeById` 里**
     //   （`astudio-adapter.ts` 同款）⇒ 两个按钮恒为惰性（零请求、零清除）。
@@ -385,7 +388,7 @@ describe('从 registry 派生的能力表与既有断言逐条相等', () => {
   //   本家的限流是「新建上游会话」闸门（≈5 次/分钟），已由会话池
   //   （`DEVECO.sessionTtlMs` / `newSessionMinGapMs`）与错误上的
   //   `providerRetryAfterMs` 处理，不落池标记 ⇒ 两个按钮是零请求、零清除。
-  expect(off).toEqual(['astudio', 'autoclaw', 'autoclawintl', 'deveco', 'doubao', 'gemini', 'loomy', 'magicrew', 'magicrewintl', 'modelscope', 'officeace'])
+  expect(off).toEqual(['astudio', 'autoclaw', 'autoclawintl', 'deveco', 'doubao', 'gemini', 'magicrew', 'magicrewintl', 'modelscope', 'officeace'])
   })
 
   it('accountTest === true 恰好是 gemini', () => {

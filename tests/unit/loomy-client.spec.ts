@@ -111,11 +111,13 @@ describe('Loomy 客户端接线', () => {
   })
 
   /**
-   * ⚠️ **Loomy 不返回限流错误**（用户报障「这个 provider 好像没发现模型限流，
-   * 把重置所有按钮删掉」）：积分耗尽时静默降级为扣永久积分，故
-   * 「重测 / 重置」对它毫无意义 —— 重测永远测不出限流、还会白烧积分。
+   * ⚠️ **2026-12-17 修正**：原用例断言「Loomy 不渲染重测/重置」，理由是
+   * 「Loomy 不返回限流错误」——该前提早已不成立：Loomy 会返回 429/503、
+   * 适配器会写 `modelRateLimits`、选号层也会据此拦截并报「可用账号均在限流中」。
+   * 登记 `rateLimit: false` 的后果是「标记写进池却没有任何按钮能清掉」。
+   * 现恢复 `rateLimit: true`，按钮由 `supportsRateLimit(provider)` 门控渲染。
    */
-  it('Loomy 不渲染「重测所有 / 重置所有」与卡片级「重测 / 重置」', () => {
+  it('Loomy 恢复「重测 / 重置」按钮（由 supportsRateLimit 门控渲染）', () => {
     // 面板级：两个按钮都被 supportsRateLimit 门控
     expect(hubSource).toContain('supportsRateLimit(provider)')
     // 卡片级：新增 showRateLimitActions 开关
@@ -123,12 +125,11 @@ describe('Loomy 客户端接线', () => {
     expect(hubSource).toContain('showRateLimitActions: supportsRateLimit(provider)')
   })
 
-  it('能力矩阵里 loomy 显式登记为「无限流」，且默认视为有限流', () => {
-    // ⚠️ 2026-10-08 改：限流表由 registry 派生，故改为**行为断言**
-    //（原先正则扫 `credits-capabilities.js` 的 `loomy: Object.freeze({ rateLimit: false })`）。
-    // Loomy 显式 false
-    expect(supportsRateLimit('loomy')).toBe(false)
-    expect(RATE_LIMIT_CAPABILITIES.loomy).toEqual({ rateLimit: false })
+  it('能力矩阵里 loomy 视为有限流（rateLimit 不再为 false），且默认视为有限流', () => {
+    // ⚠️ 2026-10-08 改：限流表由 registry 派生，故改为**行为断言**。
+    // ⚠️ 2026-12-17 修正：loomy 的 rateLimit 由 false 改回 true（见上条说明）。
+    expect(supportsRateLimit('loomy')).toBe(true)
+    expect(RATE_LIMIT_CAPABILITIES.loomy).not.toEqual({ rateLimit: false })
     // ⚠️ 默认必须是 true（未登记视为有限流），否则新增 provider 会凭空失去按钮
     expect(supportsRateLimit('codearts')).toBe(true)
     expect(supportsRateLimit('未登记的 provider')).toBe(true)

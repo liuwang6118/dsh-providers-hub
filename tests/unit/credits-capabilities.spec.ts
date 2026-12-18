@@ -326,7 +326,10 @@ describe('模型限流按钮门控（重测 / 重置）', () => {
     //   字段语义** ⇒ 必然一起为 false（漏登记会让本条理由失真）。
     // - gemini / officeace：限流由服务端配额管理，本地标记清掉 / 重测通过
     //   都恢复不了配额；
-    // - loomy：根本不返回限流错误。
+    // - ⚠️ 2026-12-17 修正：**loomy 已退出本表**。原注释「根本不返回限流错误」
+    //   的前提早已不成立 —— 它会返回 429/503、适配器会写 `modelRateLimits`
+    //   （`loomy-adapter.ts` 的 `updateModelRateLimit` 写点），选号层也会据此拦截。
+    //   登记 `rateLimit: false` 导致「标记写进池却没有任何按钮能清掉」，现恢复 true。
     //
     // ⚠️ 2026-10-20：本条期望值曾在合并 remote master 时被写成
     //    `['accio', …]`（上游口径），与本 fork 的注册表不一致：accio 已于
@@ -343,7 +346,7 @@ describe('模型限流按钮门控（重测 / 重置）', () => {
     //   ⇒ 两个按钮恒为惰性。本家的限流是「新建上游会话 ≈5 次/分钟」闸门，
     //   由会话池（`DEVECO.sessionTtlMs` / `newSessionMinGapMs`）与错误上的
     //   `providerRetryAfterMs` 处理，与「重测 / 重置」按钮语义不相交。
-    expect(disabled).toEqual(['astudio', 'autoclaw', 'autoclawintl', 'deveco', 'doubao', 'gemini', 'loomy', 'magicrew', 'magicrewintl', 'officeace'])
+    expect(disabled).toEqual(['astudio', 'autoclaw', 'autoclawintl', 'deveco', 'doubao', 'gemini', 'magicrew', 'magicrewintl', 'officeace'])
   })
 
   it('★ 「产品取舍」那一类也必须被点名（不得悄悄混进「管辖不到」里）', () => {

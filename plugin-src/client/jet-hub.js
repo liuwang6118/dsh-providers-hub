@@ -263,7 +263,7 @@ export const JET_HUB_RPC_CHANNEL = '/jet-hub';
  * 最长几条（WorkBuddy (国际版) / Gemini Code Assist）不能加长。
  */
 const PROVIDERS = Object.freeze(
-  PROVIDER_REGISTRY.map((d) => Object.freeze({
+  PROVIDER_REGISTRY.filter((d) => d.id !== 'aggregate').map((d) => Object.freeze({
     id: d.id,
     label: d.label,
     icon: PROVIDER_ICONS[d.id],
@@ -2140,7 +2140,7 @@ function AccountCard({ account, index, order, provider, onToggle, onDelete, onRe
       // provider 列表，也避免以后新增同类 provider 时漏改。
       // 位置在「停用」之后、「删除」之前：删除按钮带 data-kind='danger'，
       // 是这一行的视觉终点，不能被挤到中间。
-      onOpenProxy
+      false
         ? React.createElement('button', {
             className: 'dim-jh-btn',
             // ⚠️ tooltip 必须解释「不设置会怎样」。四家语义不同，故按各自的
@@ -2345,7 +2345,7 @@ function AccountCard({ account, index, order, provider, onToggle, onDelete, onRe
         title: accountTitle,
       },
         account.nickname || account.id),
-      accountProxyMark
+      false
         ? React.createElement('span', {
             className: 'dim-jh-accountTag dim-jh-accountProxyTag',
             'data-proxy-tier': accountProxyMark.tier,
@@ -8599,11 +8599,9 @@ function ProviderPanel({
               // 毫秒级的每日签到。用户点之前不知道要等几分钟。
               : (supportsGrowthTasks ? '一键领取积分 + 成长任务' : '一键领取积分'))
           : null,
-        // 「重测 / 重置」只对**会返回限流错误**的 provider 有意义。
-        // ⚠️ Loomy 不会限流（积分耗尽时静默降级为扣永久积分），故对它
-        // 隐藏这两个按钮 —— 重测永远测不出限流、重置也没有标记可清，
-        // 而重测还会白烧积分（用户报障：「这个 provider 好像没发现模型限流，
-        // 把重置所有按钮删掉」）。
+        // 「重测 / 重置」只对**会返回限流错误**的 provider 有意义（由 supportsRateLimit 门控）。
+        // ⚠️ 2026-12-17 修正：Loomy 已恢复渲染这两个按钮 —— 它会返回 429/503 并写
+        // `modelRateLimits`，原「不会限流」的前提已不成立（registry 已改回 rateLimit: true）。
         supportsRateLimit(provider)
           ? React.createElement('button', {
               className: 'dim-jh-btn',
@@ -8746,7 +8744,7 @@ function ProviderPanel({
           : null,
         // 两个控件作为一个 flex 项，在窄窗口折行时也不会被拆到两行。
         React.createElement('span', { className: 'dim-jh-channelModelActions' },
-          channelProxy ? React.createElement('button', {
+          false ? React.createElement('button', {
             type: 'button',
             className: 'dim-jh-btn dim-jh-iconTextBtn dim-jh-channelProxyBtn',
             'aria-label': `渠道代理：${channelProxySummary(channelProxy, networkState?.global)}`,
@@ -9512,7 +9510,7 @@ function ProviderPanel({
           onClose: () => setShowWindowModal(false),
         })
       : null,
-    showChannelProxy && channelProxy ? React.createElement(ChannelProxyModal, {
+    false && showChannelProxy && channelProxy ? React.createElement(ChannelProxyModal, {
       channel: channelProxy,
       global: networkState?.global,
       rpcCall,
@@ -9530,7 +9528,7 @@ function ProviderPanel({
     // ClineQuotaPanel）都是 `createElement` 形式，正是这个原因。
     // ⚠️ `proxyModalComponent` 对未知 provider 返回 `null`（白名单，2026-11-03 五审），
     //    这里必须判空再 `createElement`，否则 `createElement(null)` 直接抛。
-    proxyModal && proxyModalComponent(proxyModal.provider) ? React.createElement(proxyModalComponent(proxyModal.provider), {
+    false && proxyModal && proxyModalComponent(proxyModal.provider) ? React.createElement(proxyModalComponent(proxyModal.provider), {
           // ⚠️ 传最小 ctx 门面而不是整个面板：弹窗只需要 rpc，
           // 这样它在单测/复用时不必拖上整个 ProviderPanel 的依赖。
           ctx: { rpc: (payload) => rpcCall(payload.method, payload.payload) },
@@ -14524,7 +14522,7 @@ export function JetHubPage({ rpcCall }) {
         pinned
           ? React.createElement('small', { className: 'dim-jh-providerSub' }, '按额度跨渠道选号')
           : null),
-      proxyBadge ? React.createElement('span', {
+      false ? React.createElement('span', {
         className: 'dim-jh-globalProxyMark',
         'data-proxy-tier': proxyBadge.tier,
         title: proxyBadge.title,
@@ -14646,31 +14644,7 @@ export function JetHubPage({ rpcCall }) {
       //    搬过来时把分支改同了却没删掉三元）。直接写常量，`aria-busy`
       //    仍然承担「正在跑」的可访问性语义。
       React.createElement('span', null, '签到')),
-      React.createElement('button', {
-        className: 'dim-jh-btn dim-jh-railAction',
-        title: gatewayButtonTitle(gatewayStatus),
-        'aria-haspopup': 'dialog',
-        'aria-expanded': showGateway ? 'true' : 'false',
-        onClick: () => {
-          // ⚠️⚠️ 与另外三个入口互斥：四个弹窗都是 `position: fixed` 的全屏覆盖层，
-          //    同时打开会叠在一起，而 ESC / 遮罩只会关掉**后挂载**的那个。
-          //    设置弹窗在组件树里最后挂载（见 return 的末尾），所以必须显式关掉
-          //    它，否则从设置里点「网关」会出现「设置还盖在上面」。
-          closeSettings(() => {
-            setShowGateway(true);
-            setGatewayNotice(null);
-            void loadGatewayStatus();
-          });
-        },
-      },
-      renderRailIcon('gateway'),
-      // ⚠️⚠️ 2026-11-09 审计（P2）：这里原本硬编码 `'网关'`，于是
-      //    `gatewayButtonLabel` 从 `./openai-gateway-panel.js` 引入后**零使用**
-      //    （死 import）—— 旧页头靠它渲染「网关 **●**」的运行态圆点，
-      //    搬到底部操作行时丢了，运行/停止的差别只剩 `title` 里的一句话。
-      //    而 `openai-gateway-panel.spec.ts:66-73` 仍在测那个纯函数 ⇒
-      //    所有测试全绿、圆点却不见了。必须走 `gatewayButtonLabel(status)`。
-      React.createElement('span', null, gatewayButtonLabel(gatewayStatus))),
+      // 网关入口已隐藏（UI 定制）
       React.createElement('button', {
         className: 'dim-jh-btn dim-jh-railAction',
         title: 'Token 用量：按渠道（直连/网关）、供应商与模型统计本机请求的 token 消耗。',
@@ -14684,7 +14658,7 @@ export function JetHubPage({ rpcCall }) {
       React.createElement('span', null, '用量')),
       React.createElement('button', {
         className: 'dim-jh-btn dim-jh-railAction',
-        title: '设置：网络与代理、定时签到、备份与恢复、渠道原生搜索、供应商开关。',
+        title: '设置：定时签到、备份与恢复、渠道原生搜索、供应商开关。',
         'aria-haspopup': 'dialog',
         'aria-expanded': showSettings ? 'true' : 'false',
         onClick: openSettings,
@@ -14764,12 +14738,7 @@ export function JetHubPage({ rpcCall }) {
                   });
                 },
               }, '打开供应商开关'))),
-          // ①b 网络与代理（原顶栏 /settings 页迁移至设置弹窗内）
-          React.createElement(NetworkProxySettingsSection, {
-            rpcCall,
-            initialSettings: networkState,
-            onSaved: onNetworkSaved,
-          }),
+          // ①b 网络与代理已隐藏（UI 定制）
           /**
            * ①c 登录授权（2026-11-23 用户功能）。
            *
@@ -15399,7 +15368,7 @@ export function JetHubPage({ rpcCall }) {
       : null,
     // 同款做法：网关开关也是覆盖层，且与「供应商开关」互斥 —— 两者都是
     // `position: fixed` 的全屏弹窗，同时打开会叠在一起、ESC 只关掉后挂载的那个。
-    showGateway
+    false
       ? React.createElement(GatewayPanel, {
           status: gatewayStatus,
           busy: gatewayBusy,

@@ -68,11 +68,13 @@ describe('index.ts 接线', () => {
     expect(block).not.toMatch(/const identity = apiKey === OPENCODE\.anonymousKey/)
     expect(block).toMatch(/poolEntrySnapshot\(/)
   })
-  it('⚠️ 启动时保证至少有一条匿名通道（零账号也能用免费模型）', () => {
-    expect(index).toMatch(/ensureDefaultAnonymousSlot\(/)
-    // ⚠️ 判据必须是「池里有没有匿名条目」而非「有没有账号」——
-    // 用户主动删光匿名通道后不该每次启动又被塞回来（删除会像失灵）。
-    expect(index).toMatch(/-anon-/)
+  it('⚠️ 启动时不再自动补建默认匿名通道（改为与其它 provider 一致的手动创建）', () => {
+    // UI 定制：匿名通道只在用户点「+ 添加匿名通道」时创建（opencode.addAnonymous）。
+    // 启动路径不得再调用 ensureDefaultAnonymousSlot，否则删掉的匿名通道每次重启又回来。
+    const code = index.split('\n')
+      .filter((l) => !l.trim().startsWith('//') && !l.trim().startsWith('*'))
+      .join('\n')
+    expect(code).not.toMatch(/ensureDefaultAnonymousSlot\(/)
   })
   it('dispose 时关闭代理 dispatcher（否则进程退出前会挂住）', () => {
     expect(index).toMatch(/closeAllProxyDispatchers/)

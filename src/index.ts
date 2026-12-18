@@ -12,6 +12,7 @@ import { codeartsImagePart, codeartsVisionModel, registerCodeArtsLlm, PROVIDER a
 import { installAnalyzeImage } from './analyze-image.js'
 import { selectPrewarmProviders, startCatalogPrewarm } from './catalog-prewarm.js'
 import { broadcastCatalogChanged } from './catalog-broadcast.js'
+import { applyProviderOrderToLlm } from './provider-order-sync.js'
 import { registerBuddyLlm } from './buddy-adapter.js'
 import { registerLobsteraiLlm } from './lobsterai-adapter.js'
 import { registerQoderLlm } from './qoder-adapter.js'
@@ -341,7 +342,7 @@ import { createProviderExpiry } from './provider-expiry.js'
 // （它调 handleOpencodeRpc），本文件**不再**单独注册端点 —— 详见
 // `opencode-rpc.ts` 模块头「为什么是被主 switch 调用」。
 import {
-  ensureDefaultAnonymousSlot, listIdentitySlots, poolEntrySnapshot,
+  listIdentitySlots, poolEntrySnapshot,
 } from './opencode-auth.js'
 import { OPENCODE } from './opencode-product.js'
 import type { OpencodeCredential } from './opencode.js'
@@ -7074,24 +7075,9 @@ const zcodeAdapter = registerZcodeLlm(ctx, {
     // 限制才接的）。先发原图，撞到限制再按实测加。
     readImage: makeReadImage(ctx),
   })
-  // 保证至少有一条匿名通道（零账号也能用免费模型）。
-  //
-  // ⚠️ **不 await**：`apply()` 是同步的（不能 await），而这里是异步 IO。
-  // 走 fire-and-forget —— 它只是「补一条默认条目」，失败最坏结果是用户
-  // 手动点「+ 添加匿名通道」，而 `listIdentitySlots` 每次请求都实时读池，
-  // 补完立即生效，不需要等它。
-  void ensureDefaultAnonymousSlot(
-    (entry) => pool.addAccount(entry),
-    (refName, value) => ctx.credentials.set(credentialRef(refName), value),
-    () => pool.listAccountsByProvider(OPENCODE.id),
-    // ⚠️ 判据是「池里有没有匿名条目」而不是「有没有账号」：用户若主动
-    // 删光了匿名通道，那是明确选择，不该每次启动又塞回来（删除会像失灵）。
-    () => pool.listAccountsByProvider(OPENCODE.id).some((e) => e.id.startsWith(`${OPENCODE.id}-anon-`)),
-  ).then((id) => {
-    if (id !== '') ctx.logger.info(`[codearts-auth] 已为 OpenCode 创建默认匿名通道：${id}`)
-  }).catch((error: unknown) => {
-    ctx.logger.warn(`[codearts-auth] 创建默认 OpenCode 匿名通道失败：${String(error)}`)
-  })
+  // UI 定制：不再在启动时自动补建默认匿名通道。
+  // OpenCode 的匿名通道改为完全手动创建（面板「+ 添加匿名通道」→ `opencode.addAnonymous`），
+  // 与其它 provider 一致：池里没有任何匿名条目时就是没有，不会每次启动又被塞回来。
 
   // models.dev 本地缓存：启动预热 + **定期刷新**（用户 2026-10-17）。
   //
@@ -8598,6 +8584,3 @@ async function fetchBalanceReading(
     })
   })
 }
-
-
-

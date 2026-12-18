@@ -158,6 +158,77 @@ describe('fetchDevecoCreditBalance', () => {
     expect(result.error).toContain('HTTP 400')
     expect(result.error).toContain('SSE request missing header:Chat-Id')
   })
+
+  /**
+   * ⚠️ 2026-12-18 修复：**账户级共享配额被逐模型求和 ⇒ 重复计数 24 倍**
+   *
+   * 实测真实响应（`POST /sse/codeGenie/queryUsageQuota`）：`userHourly.usage`
+   * 有 24 个模型键，每个键的 `total` / `used` / `remaining` **逐字相同**
+   *（100,000,000 / 3,122,335 / 96,877,665）—— 账户级共享配额被投影到每个
+   * 模型键上，不是 24 份独立配额。旧实现求和 ⇒ 24 亿（面板显示 2400.00M）。
+   */
+  it('★★ 所有模型条目数值相同 ⇒ 账户级共享配额，取单值不求和（不得重复计数）', async () => {
+    const SHARED = { total: 100000000, used: 3122335, remaining: 96877665 }
+    const usage = Object.fromEntries(
+      ['DeepSeek-V4.1-Flash-1017', 'glm-5.3', 'openpangu', 'deepseek-v4.1-flash']
+        .map((model) => [model, { ...SHARED }]),
+    )
+    const fetcher = (async (url: string | URL | Request) => {
+      if (String(url).endsWith('/codeGenie/credit/query')) {
+        return new Response(JSON.stringify({ code: 124002, message: '用户修改的审核状态非法' }), { status: 401 })
+      }
+      return new Response(JSON.stringify({
+        code: 200,
+        data: {
+          userMonthly: { enabled: false },
+          userWeekly: { enabled: false },
+          userHourly: {
+            enabled: true,
+            nextResetTime: '2026-12-19 00:00:00',
+            periodHours: 24,
+            usage,
+          },
+        },
+      }), { status: 200 })
+    }) as unknown as typeof fetch
+
+    const result = await fetchDevecoCreditBalance(CREDENTIAL, DEVECO, fetcher)
+
+    expect(result.error).toBeUndefined()
+    // 1 亿（不是 4 × 1 亿 = 4 亿）
+    expect(result.balance?.total).toBe(100000000 - 3122335)
+    expect(result.balance?.packages[0]?.total).toBe(100000000)
+    expect(result.balance?.packages[0]?.used).toBe(3122335)
+    // periodHours=24 ⇒ 窗口标签按真实周期显示「每日」，不是上游键名的「本小时」
+    expect(result.balance?.packages[0]?.name).toBe('每日 Token 配额')
+    expect(result.balance?.packages[0]?.cycleEndTime).toBe('2026-12-19 00:00:00')
+  })
+
+  it('各模型条目数值不同 ⇒ 真的逐模型配额，仍求和（不误伤多模型独立配额）', async () => {
+    const fetcher = (async (url: string | URL | Request) => {
+      if (String(url).endsWith('/codeGenie/credit/query')) {
+        return new Response(JSON.stringify({ code: 124002, message: 'x' }), { status: 401 })
+      }
+      return new Response(JSON.stringify({
+        code: 200,
+        data: {
+          userWeekly: {
+            enabled: true,
+            usage: {
+              'model-a': { used: '34000', total: '500000' },
+              'model-b': { used: '1000', total: '100000' },
+            },
+          },
+        },
+      }), { status: 200 })
+    }) as unknown as typeof fetch
+
+    const result = await fetchDevecoCreditBalance(CREDENTIAL, DEVECO, fetcher)
+
+    expect(result.balance?.packages[0]?.total).toBe(600000)
+    expect(result.balance?.packages[0]?.used).toBe(35000)
+    expect(result.balance?.packages[0]?.name).toBe('本周 Token 配额')
+  })
 })
 
 /**

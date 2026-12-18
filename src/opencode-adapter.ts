@@ -291,7 +291,10 @@ export class OpencodeAdapter extends LlmAdapter {
    * （minimax 的同款真实缺陷，见 `minimax-adapter.ts` 的注释）。
    */
   listAllModels(): readonly { id: string; name: string; isFree?: boolean }[] {
-    return OPENCODE_FALLBACK_MODELS.map((m) => ({ id: m.id, name: m.name, isFree: m.isFree }))
+    // 委托共享骨架：返回远端目录（含新上线的免费模型），而不是静态兜底表。
+    // 旧实现只返回 OPENCODE_FALLBACK_MODELS（16 个），导致设置页看不到远端新增模型、
+    // 无法禁用它们，而选择器（listModels）走远端目录仍显示它们。
+    return this.skeletonCatalog.listAllModels()
   }
 
   /**
