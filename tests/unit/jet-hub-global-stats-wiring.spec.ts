@@ -100,10 +100,19 @@ function resetRender(): void {
   callbacks = []
 }
 
+/**
+ * 统计对象形状。
+ *
+ * ⚠️ 2026-12-21 起积分**按单位分桶**（`totalByUnit` / `remainingByUnit`），
+ * 不再是 `totalCredits` / `remainingCredits` 两个标量 —— 跨量纲求和会把
+ * DevEco/ZCode 的 token 当积分加进去（用户报障：总积分 100,002,821 里 1 亿是 token）。
+ */
+type UnitBuckets = { credit: number; token: number }
+
 type Stats = {
   accounts: number
-  totalCredits: number | null
-  remainingCredits: number | null
+  totalByUnit: UnitBuckets | null
+  remainingByUnit: UnitBuckets | null
   creditsLoading: boolean
   creditsPartial: boolean
   totalUnknown?: boolean
@@ -146,7 +155,7 @@ async function runGlobalStats(
   }
   for (const w of writes) {
     const v = w.value as Record<string, unknown> | null
-    if (v !== null && typeof v === 'object' && 'totalCredits' in v) seen.push(v as Stats)
+    if (v !== null && typeof v === 'object' && 'totalByUnit' in v) seen.push(v as Stats)
   }
   return seen
 }
@@ -168,15 +177,15 @@ function makeRpc(overrides: Record<string, unknown> = {}) {
       if (provider === 'codearts') {
         return {
           accounts: [
-            { id: 'codearts-0', balance: { total: 100, packages: [{ total: 500, active: true }] } },
-            { id: 'codearts-1', balance: { total: 200, packages: [{ total: 900, active: false }] } },
+            { id: 'codearts-0', balance: { total: 100, packages: [{ total: 500, active: true, remaining: 100, unit: 'credit' }] } },
+            { id: 'codearts-1', balance: { total: 200, packages: [{ total: 900, active: false, remaining: 200, unit: 'credit' }] } },
           ],
         }
       }
       if (provider === 'buddy') {
         return {
           accounts: [
-            { id: 'buddy-0', balance: { total: 300, packages: [{ total: 400, totalKnown: false }] } },
+            { id: 'buddy-0', balance: { total: 300, packages: [{ total: 400, totalKnown: false, remaining: 300, unit: 'credit' }] } },
           ],
         }
       }
@@ -190,9 +199,9 @@ describe('全局统计带（行为级）', () => {
   it('能真实渲染并真的写出统计对象（防止「加载失败」被当成通过）', async () => {
     const stats = await runGlobalStats(makeRpc())
     expect(stats.length, '没有任何 setGlobalStats 写入 ⇒ 探针本身失效').toBeGreaterThan(0)
-    // 两段式：第一段 totalCredits:null（loading），第二段落定。
+    // 两段式：第一段分桶为 null（loading），第二段落定。
     expect(stats[0].creditsLoading).toBe(true)
-    expect(stats[0].totalCredits).toBeNull()
+    expect(stats[0].totalByUnit).toBeNull()
     expect(stats[stats.length - 1].creditsLoading).toBe(false)
   })
 
@@ -202,7 +211,7 @@ describe('全局统计带（行为级）', () => {
     // 500（A 有效且可知）+ 0（B 失效）+ 0（C 不可知）
     // ⚠️ 三包 total 是 500 / 900 / 400，任何「取错字段」「漏判条件」都会变数。
     expect(
-      last.totalCredits,
+      last.totalByUnit.credit,
       '总积分必须是 500 —— 900 是 active:false 的失效包、400 是 totalKnown:false 的假分母，'
       + '两者计入会让「总积分」与「剩余积分」同形（2026-11-05 报障）',
     ).toBe(500)
@@ -212,7 +221,7 @@ describe('全局统计带（行为级）', () => {
     const stats = await runGlobalStats(makeRpc())
     const last = stats[stats.length - 1]
     // 100 + 200 + 300（codearts-0 / codearts-1 / buddy-0）
-    expect(last.remainingCredits).toBe(600)
+    expect(last.remainingByUnit.credit).toBe(600)
   })
 
   it('★★★ 有 totalKnown:false 的包 ⇒ totalUnknown 必须置位（容错不能静默）', async () => {
@@ -227,7 +236,7 @@ describe('全局统计带（行为级）', () => {
       buddy: [{ id: 'buddy-0', balance: { total: 300, packages: [{ total: 400, active: true }] } }],
     }))
     expect(known[known.length - 1].totalUnknown).toBe(false)
-    expect(known[known.length - 1].totalCredits).toBe(900) // 500 + 400
+    expect(known[known.length - 1].totalByUnit.credit).toBe(900) // 500 + 400
   })
 
   it('★★ 任一渠道读取失败 ⇒ creditsPartial 置位，但其余渠道照常求和（部分数据比没有有用）', async () => {
@@ -235,7 +244,7 @@ describe('全局统计带（行为级）', () => {
     const last = stats[stats.length - 1]
     expect(last.creditsPartial, 'codearts 抛错 ⇒ 必须标记 partial（否则读数静默偏小）').toBe(true)
     // buddy 仍然算进来
-    expect(last.remainingCredits).toBe(300)
+    expect(last.remainingByUnit.credit).toBe(300)
     // 反向对照：全部成功 ⇒ 不得置位（恒真就无意义了）
     const clean = await runGlobalStats(makeRpc())
     expect(clean[clean.length - 1].creditsPartial).toBe(false)
@@ -245,16 +254,16 @@ describe('全局统计带（行为级）', () => {
     const stats = await runGlobalStats(makeRpc({
       codearts: [
         { id: 'codearts-0', balance: null },
-        { id: 'codearts-1', balance: { total: 200, packages: [{ total: 900, active: true }] } },
+        { id: 'codearts-1', balance: { total: 200, packages: [{ total: 900, active: true, remaining: 200, unit: 'credit' }] } },
       ],
     }))
     const last = stats[stats.length - 1]
     expect(last.creditsPartial, 'balance:null 是「读取失败」，必须计入 partial').toBe(true)
     // ⚠️ 500 = codearts-1 的 200 + buddy-0 的 300（`balance:null` 那条**不加 0**，
     //    也不吃掉别的渠道的读数 —— 若把 null 当成 0 之外的任何值，这里都会变）。
-    expect(last.remainingCredits, 'null 账号不得贡献 0 —— 只算真读到的那条').toBe(500)
+    expect(last.remainingByUnit.credit, 'null 账号不得贡献 0 —— 只算真读到的那条').toBe(500)
     // 900 只来自 codearts-1 的有效包；buddy 的包 totalKnown:false ⇒ 不计总分。
-    expect(last.totalCredits).toBe(900)
+    expect(last.totalByUnit.credit).toBe(900)
   })
 
   it('★★ 账号数只数 account.list 回来的条目，不数 provider 个数', async () => {
@@ -262,5 +271,68 @@ describe('全局统计带（行为级）', () => {
     const last = stats[stats.length - 1]
     // codearts 2 + buddy 1（其余 provider 回 [])
     expect(last.accounts).toBe(3)
+  })
+
+  /**
+   * ★★★ **用户报障场景的真实复现**（2026-12-21）。
+   *
+   * ## 现场
+   *
+   * 页头「总积分」显示 `100,002,821`：4 个账号的真积分合计 2,821，而 DevEco 的
+   * **1 亿 token 配额**（账号卡片如实写着 `100.00M Token`）被当成积分加了进去。
+   *
+   * ## 这条用例为什么不可替代
+   *
+   * 上面的用例只覆盖「全部是 credit」的路径 —— 在那种数据下，分桶与不分桶算出的
+   * 数字**完全相同**，所以它们抓不住本缺陷。只有真的混入 token 包，判据才有分辨力。
+   *
+   * ⚠️ monkeycode 同时产出 credit 包与 token 包（`buildMonkeycodeBalance`），
+   *    这里就用那个真实形态：**同一账号**两种单位并存，验证逐包分桶而非按账号归属。
+   */
+  it('★★★ 复现报障：token 配额不得混进积分（1 亿 token + 2821 积分）', async () => {
+    const stats = await runGlobalStats(makeRpc({
+      deveco: [{
+        id: 'deveco-0',
+        balance: {
+          // DevEco 配额回退路径：单个 token 包，总额 1 亿
+          total: 100000000,
+          packages: [{ total: 100000000, remaining: 100000000, active: true, unit: 'token' }],
+        },
+      }],
+      // monkeycode 的真实形态：同一账号 credit 包 + token 包并存
+      monkeycode: [{
+        id: 'monkeycode-0',
+        balance: {
+          total: 12.5,
+          packages: [
+            { total: 12.5, remaining: 12.5, active: true, unit: 'credit', totalKnown: false },
+            { total: 8000000, remaining: 8000000, active: true, unit: 'token' },
+          ],
+        },
+      }],
+      codearts: [
+        { id: 'codearts-0', balance: { total: 2821, packages: [{ total: 2821, remaining: 2821, active: true, unit: 'credit' }] } },
+      ],
+      // ⚠️ 必须显式清掉默认 fixture 里的 buddy（它贡献 300 积分），否则期望值会被污染。
+      buddy: [],
+    }))
+    const last = stats[stats.length - 1]
+    // ① 积分桶**不得**包含任何 token 数字（这是报障的实质）
+    expect(
+      last.totalByUnit.credit,
+      '★★★ 积分桶必须只有真实积分（2821）—— 混进 1 亿 token 就是报障原状',
+    ).toBe(2821)
+    // ② token 桶单独存放，且 = DevEco 1 亿 + monkeycode 800 万
+    expect(
+      last.totalByUnit.token,
+      'token 必须落进独立的桶，不得被丢弃（丢数据与混加同样错）',
+    ).toBe(108000000)
+    // ③ 剩余积分同理：只有 codearts 的 2821 进 credit 桶
+    expect(last.remainingByUnit.credit).toBe(2821)
+    // ④ 反向自证：旧口径「一个标量」若复活，会得到含 token 的合计
+    expect(
+      last.totalByUnit.credit,
+      '★ 反向自证：这个数绝不能等于含 token 的合计',
+    ).not.toBe(100002821)
   })
 })

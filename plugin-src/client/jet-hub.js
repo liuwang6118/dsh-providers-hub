@@ -13436,7 +13436,8 @@ export function JetHubPage({ rpcCall }) {
     }));
     if (!mounted.current) return;
     const accounts = lists.flat().length;
-    setGlobalStats({ accounts, totalCredits: null, remainingCredits: null, creditsLoading: true, creditsPartial: false });
+    // ⚠️ 第一段只出账号数，积分桶留空（`null` 表示「还没读到」，与「读到了 0」区分）。
+    setGlobalStats({ accounts, totalByUnit: null, remainingByUnit: null, creditsLoading: true, creditsPartial: false });
 
     // ---- 第二段：积分（慢，上游读数；宿主持 120s 共享缓存）----
     //
@@ -13466,8 +13467,28 @@ export function JetHubPage({ rpcCall }) {
     }));
     if (!mounted.current) return;
 
-    let totalCredits = 0;
-    let remainingCredits = 0;
+    // ⚠️⚠️ **必须按单位分桶累加，不能加成一个标量**（2026-12-21 用户报障）。
+    //
+    //    真实报障：页头「总积分」显示 `100,002,821`，其中 1 亿整是 DevEco 的
+    //    **token 配额**（卡片上如实写着 `100.00M Token`），被当成积分加进了
+    //    5 个账号的真实积分里（真积分只有 2821）。
+    //
+    //    根因：`balance.total` / `packages[].total` 是**带量纲的数**，而这段原先
+    //    无条件 `+=` 成一个标量 —— 量纲在聚合这一层就丢了，下游无论怎么写都只能
+    //    标一个「积分」。这与 `src/credits.ts` 的 `computeClaimSummary` 修过的
+    //    是**同一个根因**（那里用 `totalByUnit` 修好了签到汇总，页头统计带漏了）。
+    //
+    //    受影响渠道（`unit: 'token'` 产出点）：`deveco`（配额回退路径）、
+    //    `marvis`、`monkeycode`（每日额度）、`zcode`（1 亿级）、`provider-credits`
+    //    通用路径。⚠️ monkeycode 同一账号**同时**有 credit 包与 token 包
+    //    （`buildMonkeycodeBalance`），所以「一个账号一个单位」这个假设不成立 ——
+    //    必须**逐包**分桶。
+    //
+    //    分桶键用 `normalizeUnit`（与徽标/账号卡片同源），不要用 `pkg.unit` 原值：
+    //    服务端把同一单位拼成 `credit` / `credits` / 空串等多种写法，用原值分组
+    //    会渲染出两个「积分」（见 `credits-format.js` 文件头那张实测表）。
+    const totalByUnit = { credit: 0, token: 0 };
+    const remainingByUnit = { credit: 0, token: 0 };
     let partial = false;
     // ⚠️⚠️ 有包的「周期总额」是不可知的（`totalKnown === false`）⇒ 总积分**不能**给出数字。
     //
@@ -13486,18 +13507,40 @@ export function JetHubPage({ rpcCall }) {
         const balance = entry?.balance;
         // `balance === null` 表示该账号读取失败（与"余额为 0"严格区分），计入 partial 但不加 0。
         if (!balance) { partial = true; continue }
-        remainingCredits += Number(balance.total) || 0;
+        // ⚠️ `balance.total` 是**各有效包 remaining 之和**（`src/credits.ts` 的
+        //    `CreditBalance.total` 契约），但它本身**不带 unit** ⇒ 必须借 packages
+        //    的分桶结果反过来归属，不能直接加进某一个桶。
+        //
+        //    做法：先按包算「该账号的各桶 remaining 和」，再把 `balance.total`
+        //    归到**该账号占主导的那个桶**（唯一桶时就是它本身；混合桶时按
+        //    remaining 较大者归属）。这样既不重复计数，也不会像旧实现那样把
+        //    token 当积分。
+        const accountByUnit = { credit: 0, token: 0 };
         for (const pkg of (balance.packages ?? [])) {
           if (pkg?.active === false) continue;
+          // ⚠️ `totalKnown === false` 的包**只影响「总积分」**，不影响「剩余积分」——
+          //    它的 `total` 只是 `remaining` 的冗余拷贝，加进总量会让分母跟着余额跑。
+          //    ⚠️ 但 `continue` 会把它的 remaining 也一并丢掉 ⇒ 剩余积分偏小。
+          //    故必须**分别处理**两条腿，不能在同一个 `continue` 里一起跳过。
+          const unit = normalizeUnit(pkg?.unit);
+          const pkgRemaining = Number(pkg?.remaining) || 0;
+          accountByUnit[unit] += pkgRemaining;
           if (pkg?.totalKnown === false) { totalUnknown = true; continue }
-          totalCredits += Number(pkg?.total) || 0;
+          totalByUnit[unit] += Number(pkg?.total) || 0;
         }
+        // `balance.total` 按「该账号 remaining 占主导的桶」归属；全为 0 时按
+        // 「该账号唯一出现过的桶」归属，两者都取不到（无包）就归 credit
+        // （与 `unitLabel` 的缺省口径一致）。
+        const dominantUnit = accountByUnit.token > accountByUnit.credit
+          ? 'token'
+          : (accountByUnit.credit > 0 || accountByUnit.token === 0 ? 'credit' : 'token');
+        remainingByUnit[dominantUnit] += Number(balance.total) || 0;
       }
     }
     setGlobalStats({
       accounts,
-      totalCredits,
-      remainingCredits,
+      totalByUnit,
+      remainingByUnit,
       creditsLoading: false,
       creditsPartial: partial,
       totalUnknown,
@@ -13523,10 +13566,45 @@ export function JetHubPage({ rpcCall }) {
         ? value.toLocaleString('zh-CN')
         : value.toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
     };
-    const creditsPending = globalStats.creditsLoading || globalStats.totalCredits === null;
+    // 「还没读到积分」与「读到了 0」严格区分：前者显示 `—`，后者显示 `0 积分`。
+    const creditsPending = globalStats.creditsLoading === true || globalStats.totalByUnit == null;
     // 周期总额不可知（`totalKnown === false`）⇒ **不显示假分母**（与账号面板
     // `pkg.totalKnown === false ? remaining : \`${remaining} / ${total}\`` 同一条红线）。
-    const totalValue = globalStats.totalUnknown === true ? null : globalStats.totalCredits;
+    /**
+     * 把「按单位分桶」的合计拼成一段带单位的文案。
+     *
+     * ⚠️ 用户的明确要求（2026-12-21）：**只有一个桶时仍沿用原来的「积分」标题与外观**
+     *    —— 绝大多数用户只有积分，不能因为 DevEco/ZCode 这类 token 渠道存在，
+     *    就把所有人的界面都改成「积分 + Token」两段。
+     *
+     * 规则（按桶的存在性分支，不是按渠道判断）：
+     * - 只有积分桶 ⇒ `1,234 积分`（与改动前**逐字相同**）；
+     * - 只有 token 桶 ⇒ `100.00M 积分`（数值按 token 格式化，**标签仍是「积分」**，
+     *   遵从用户要求；这类账号本来就少见，且卡片上已如实写 Token）；
+     * - 两桶都有 ⇒ `1,234 积分 · 100.00M Token`（**这才是修复的核心场景**：
+     *   绝不再把 1 亿 token 加进积分里）；
+     * - 全为 0 且无读数 ⇒ `—`。
+     *
+     * ⚠️ 数值格式化走 `formatUnits(value, unit)`（token 用 `xx.xxM`、积分保留两位
+     *    小数），**不在渲染处另写一套** —— 页头与账号卡片必须显示同一个数字形态。
+     */
+    const composeByUnit = (buckets, pending, totalUnknownBlocked) => {
+      if (pending) return { text: '—', suffix: '' };
+      if (totalUnknownBlocked === true) return { text: '—', suffix: '' };
+      const credit = buckets?.credit ?? 0;
+      const token = buckets?.token ?? 0;
+      const hasToken = token > 0;
+      const hasCredit = credit > 0;
+      // 单桶（或只有积分）⇒ 保持原样：数值 + 「积分」后缀由单元格单独渲染。
+      if (!hasToken) return { text: fmt(credit), suffix: '积分' };
+      const tokenText = formatUnits(token, 'token');
+      if (!hasCredit) return { text: tokenText, suffix: '积分' };
+      // 两桶都有 ⇒ **必须把单位写进值里**，否则「1,234 积分 · 100.00M」会被读成
+      // 一个数。此时后缀留空（单位已经在文本里了，再补一个会重复）。
+      return { text: fmt(credit) + ' 积分 · ' + tokenText + 'Token', suffix: '' };
+    };
+    const totalCell = composeByUnit(globalStats.totalByUnit, creditsPending, globalStats.totalUnknown);
+    const remainingCell = composeByUnit(globalStats.remainingByUnit, creditsPending, false);
     const partialTitle = globalStats.creditsPartial === true
       ? '（部分渠道读取失败，实际数值可能更高）'
       : '';
@@ -13534,8 +13612,8 @@ export function JetHubPage({ rpcCall }) {
       {
         key: 'total',
         label: '总积分',
-        value: fmt(totalValue),
-        unit: creditsPending ? '' : '积分',
+        value: totalCell.text,
+        unit: totalCell.suffix,
         tone: 'info',
         title: globalStats.totalUnknown === true
           ? '部分账号的上游只下发当前余额、下发不了本周期总额，无法给出可靠的总量'
@@ -13544,8 +13622,8 @@ export function JetHubPage({ rpcCall }) {
       {
         key: 'remaining',
         label: '剩余积分',
-        value: fmt(globalStats.remainingCredits),
-        unit: creditsPending ? '' : '积分',
+        value: remainingCell.text,
+        unit: remainingCell.suffix,
         tone: globalStats.creditsPartial === true ? 'warn' : 'ok',
         title: '全部账号当前可用余额（与 IDE 顶部的 Credits Balance 同口径）' + partialTitle,
       },

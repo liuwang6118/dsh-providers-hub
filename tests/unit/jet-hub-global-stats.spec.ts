@@ -230,13 +230,16 @@ describe('jet-hub 全局统计带', () => {
       /if\s*\(pkg\?\.totalKnown\s*===\s*false\)\s*\{\s*totalUnknown\s*=\s*true;\s*continue\s*\}/,
     )
     // ③ 跳过之后必须**真的把 totalCredits 的累加放在后面**（否则等于没跳过）
+    //
+    // ⚠️ 总额现在按单位分桶（`totalByUnit[unit] +=`），不再是一个标量
+    //    `totalCredits +=` —— 跨单位求和的修复见本文件末尾那条用例。
     const skipAt = fn.indexOf('totalUnknown = true')
-    const addAt = fn.indexOf('totalCredits +=')
+    const addAt = fn.indexOf('totalByUnit[unit] +=')
     expect(skipAt).toBeGreaterThan(-1)
-    expect(addAt, 'totalCredits 的累加必须在跳过分支之后').toBeGreaterThan(skipAt)
+    expect(addAt, '总额的累加必须在跳过分支之后').toBeGreaterThan(skipAt)
     // ④ 渲染侧：不可知时整格退化成 —（不能显示一个半成品数字）
     const render = bodyOf('renderGlobalStats')
-    expect(render).toMatch(/globalStats\.totalUnknown\s*===\s*true\s*\?\s*null\s*:\s*globalStats\.totalCredits/)
+    expect(render).toMatch(/totalUnknownBlocked === true\)\s*return \{ text: '—', suffix: '' \}/)
   })
 
   /**
@@ -268,5 +271,72 @@ describe('jet-hub 全局统计带', () => {
       '★★ 部分失败的说明必须拼进 title（`+ partialTitle`），否则悬浮里一个字都没有',
     ).toMatch(/'[^']*'\s*\+\s*partialTitle/)
     expect(render).toMatch(/const\s+partialTitle\s*=\s*globalStats\.creditsPartial\s*===\s*true/)
+  })
+
+  /**
+   * ★★★ **跨单位（积分 / Token）不得加成一个标量**（2026-12-21 用户报障）。
+   *
+   * ## 报障现场
+   *
+   * 页头「总积分」显示 `100,002,821`，而其中 1 亿整是 **DevEco 的 token 配额**
+   * （账号卡片上如实写着 `100.00M Token`），被当成积分加进了 5 个账号的真实积分
+   * （真积分只有 2821）。
+   *
+   * ## 根因与既有先例
+   *
+   * `balance.total` / `packages[].total` 是**带量纲的数**，旧实现无条件 `+=` 成
+   * 一个标量 ⇒ 量纲在聚合这一层就丢了，下游无论怎么写都只能标一个「积分」。
+   * 这与 `src/credits.ts` 的 `computeClaimSummary` 修过的是**同一个根因**
+   * （那里用 `totalByUnit` 修好了签到汇总，页头统计带漏了）。
+   *
+   * 受影响渠道（`unit: 'token'` 产出点）：`deveco`（配额回退路径）、`marvis`、
+   * `monkeycode`（每日额度）、`zcode`（1 亿级）、`provider-credits` 通用路径。
+   *
+   * ⚠️ **monkeycode 同一账号同时有 credit 包与 token 包**
+   *    （`buildMonkeycodeBalance`）⇒「一个账号一个单位」的假设不成立，必须逐包分桶。
+   */
+  it('★★★ 积分与 Token 分桶累加，不得加成一个标量（否则 1 亿 token 混进积分）', () => {
+    const fn = bodyOf('loadGlobalStats')
+    // ① 必须有两张分桶表（退回标量 = 报障原状）
+    expect(fn, '总积分必须按单位分桶').toMatch(/const\s+totalByUnit\s*=\s*\{\s*credit:\s*0,\s*token:\s*0\s*\}/)
+    expect(fn, '剩余积分必须按单位分桶').toMatch(/const\s+remainingByUnit\s*=\s*\{\s*credit:\s*0,\s*token:\s*0\s*\}/)
+    // ② 分桶键必须走 `normalizeUnit`（与徽标/账号卡片同源）。
+    //    ⚠️ 用 `pkg.unit` 原值当键会把 `credit` / `credits` / 空串拆成多组，
+    //       渲染出两个「积分」（见 `credits-format.js` 文件头的实测表）。
+    expect(fn, '分桶键必须归一化').toMatch(/const\s+unit\s*=\s*normalizeUnit\(\s*pkg\?\.unit\s*\)/)
+    // ③ 累加必须真的写进**按单位索引的桶**，而不是标量。
+    expect(fn).toMatch(/totalByUnit\[unit\]\s*\+=/)
+    expect(fn).toMatch(/remainingByUnit\[dominantUnit\]\s*\+=/)
+    // ④ 反向：旧的标量累加**不得复活**（它是本缺陷的原状）
+    expect(
+      fn,
+      '★★★ 不得再出现 `totalCredits +=` / `remainingCredits +=` 这种跨量纲标量累加',
+    ).not.toMatch(/totalCredits\s*\+=|remainingCredits\s*\+=/)
+  })
+
+  /**
+   * ★★ 渲染侧：只有 Token 桶时**仍保留「积分」后缀**（用户 2026-12-21 明确要求）。
+   *
+   * 绝大多数用户只有积分桶，不能因为 DevEco / ZCode 这类 token 渠道存在，就把
+   * 所有人的界面都改成「积分 + Token」两段。
+   *
+   * | 情形 | 期望 |
+   * |---|---|
+   * | 只有积分桶 | `1,234` + 后缀「积分」（与改动前逐字相同）|
+   * | 只有 Token 桶 | `100.00M` + 后缀「积分」（数值按 token 格式化，标签仍是「积分」）|
+   * | 两桶都有 | `1,234 积分 · 100.00MToken`（单位写进值里，后缀留空避免重复）|
+   */
+  it('★★ 只有 Token 桶时仍显示「积分」后缀；两桶并存时单位写进值里', () => {
+    const render = bodyOf('renderGlobalStats')
+    // ① 只有 token 桶 ⇒ 后缀仍须是「积分」
+    expect(
+      render,
+      '★★ 只有 token 桶时后缀必须仍是「积分」（用户明确要求，别改成 Token）',
+    ).toMatch(/if\s*\(!hasCredit\)\s*return\s*\{\s*text:\s*tokenText,\s*suffix:\s*'积分'\s*\}/)
+    // ② 两桶并存 ⇒ 单位写进值里，后缀留空（否则会重复标一次单位）
+    expect(render).toMatch(/suffix:\s*''\s*\}/)
+    expect(render, '两桶并存时必须同时出现两种单位').toMatch(/' 积分 · '\s*\+\s*tokenText\s*\+\s*'Token'/)
+    // ③ token 数值必须走 `formatUnits`，不得在渲染处另写一套格式化
+    expect(render).toMatch(/formatUnits\(\s*token,\s*'token'\s*\)/)
   })
 })
