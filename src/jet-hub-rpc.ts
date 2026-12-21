@@ -40,6 +40,7 @@ import { getChannelFetcher } from './channel-http-client.js'
 import { AUTO_PROVIDER as AUTO_PROVIDER_ID } from './auto-adapter.js'
 import { resolveAutoBadgeRewrite, type AutoBadgeState } from './auto-badge.js'
 import { broadcastCatalogChanged } from './catalog-broadcast.js'
+import { applyProviderOrderToLlm } from './provider-order-sync.js'
 // ★ 余额磁盘缓存（qoder 特例分支也要用，见 credits.balances 里那段说明）。
 import { noteDiskReading, readDiskReading } from './balance-disk-cache.js'
 import { gatewayPublicUrl, isGatewayEnabled, isGatewayHostFromEnv } from './openai-gateway/config.js'
@@ -13104,6 +13105,11 @@ function registerJetHubEndpoints(
         // 数组中不认识 / 缺失的 id 都有稳定兜底，并发下列表过期也不需要让用户
         // 重试，接受最后一次拖拽的结果即可。
         await pool.setProviderOrder(req.order)
+        // ⚠️ 顺序只落盘不够：宿主模型选择器按 `ctx.llm.listProviders()` 的分组顺序
+        //    渲染，而那是 `adapters` Map 的插入序（= 声明序）。不同步并广播的话，
+        //    用户拖完「供应商开关」后对话页选择器的分组顺序纹丝不动（真实报障）。
+        //    `applyProviderOrderToLlm` 自身保证**永不抛错**、失败时内容不变。
+        if (applyProviderOrderToLlm(llmServiceOf(ctx), req.order)) broadcastCatalogChanged(ctx)
         ctx.logger.info(`[jet-hub] 已更新供应商自定义显示顺序（${req.order.length} 项）`)
         return { ok: true, value: undefined }
       }
@@ -15081,4 +15087,3 @@ function reply(rpcId: string, result: unknown): Response {
   }
   return Response.json({ type: 'server-response', rpcId, result: value })
 }
-

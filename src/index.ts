@@ -12,6 +12,7 @@ import { codeartsImagePart, codeartsVisionModel, registerCodeArtsLlm, PROVIDER a
 import { installAnalyzeImage } from './analyze-image.js'
 import { selectPrewarmProviders, startCatalogPrewarm } from './catalog-prewarm.js'
 import { broadcastCatalogChanged } from './catalog-broadcast.js'
+import { applyProviderOrderToLlm } from './provider-order-sync.js'
 import { registerBuddyLlm } from './buddy-adapter.js'
 import { registerLobsteraiLlm } from './lobsterai-adapter.js'
 import { registerQoderLlm } from './qoder-adapter.js'
@@ -8404,6 +8405,20 @@ async function fetchBalanceReading(
   //（理由见上面 `officeaceAuthService` 的注释：两处各建一个会让守卫用例的
   //  spy 收不到调用）。
   ctx.provide(resolveServiceName(ctx, 'officeaceAuth'), officeaceAuthService as never)
+  // ⚠️ 把 Jet Hub 的供应商拖拽序同步到宿主 `ctx.llm` 的适配器注册顺序。
+  //    宿主模型选择器按 `ctx.llm.listProviders()` 分组，而它只读 `adapters` Map
+  //    的插入顺序（= 声明序）⇒ 不重排的话用户拖拽只在 Jet Hub 内部生效，
+  //    对话页选择器的分组顺序永远不变（用户报障）。
+  //    启动时按持久化顺序排一次；之后每次 `provider.setOrder` 都会再调并广播。
+  //    ⚠️ 必须放在全部适配器注册**之后**：adapters 此时才完整。
+  //    ⚠️ `applyProviderOrderToLlm` 自身永不抛错、失败时 Map 内容不变；但**读池**那一步
+  //       仍可能失败（`providerOrder()` 读存储），且 `ctx.llm` 在部分单测替身里不存在。
+  //       顺序只是展示偏好 ⇒ 整段兜住，绝不让它影响 `apply()`（否则插件加载失败）。
+  try {
+    if (applyProviderOrderToLlm(ctx.llm, pool.providerOrder())) broadcastCatalogChanged(ctx)
+  } catch (error) {
+    ctx.logger?.warn?.(`[jet-hub] 启动时同步供应商顺序到宿主模型选择器失败：${String(error)}`)
+  }
   // ⚠️ **本 fork 独有**（modelscope）：`ModelscopeAuth extends Service`，
   //    构造时已由 cordis 自动注册为 `ctx.modelscopeAuth`（`super(ctx, `${product.id}Auth`)`），
   //    故这里**不需要**再 provide —— 与 accio 同款（它也没有 provide 行）。
