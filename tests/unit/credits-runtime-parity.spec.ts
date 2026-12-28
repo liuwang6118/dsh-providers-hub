@@ -1063,17 +1063,15 @@ describe('★★ 生产积分表的内容（源码文本断言的行为替代）
     //    的假数据。故本清单变更时必须人工复核。
     // ⚠️ 2026-10-15：minimaxintl 与 `minimax` **共用同一个状态端点形状**
     //    （只差主机），故它同样登记（漏了它 ⇒ 国际站面板的签到状态恒 null）。
-    // ⚠️ 2026-12-26（Task 5）：qwenwork 新增只读 `fetchStatus`，
+    // ⚠️ 2026-12-26（Task 5）：qwenwork / qwenworkintl 新增只读 `fetchStatus`，
     //    内部走 `createQwenworkTaskCheckin(...).status()` 精确统计今日任务完成数
     //    （绝不发 POST），失败返回 null 让骨架回退 claim 兜底。
-    // ⚠️ 2026-12-28（本 fork）：qwenworkintl 国际站 `/api/marketing/v1/campaigns/task-center/tasks`
-    //    实测恒 404（未投放任务中心）⇒ 移除 claim / fetchStatus / precheckStatus。
     const table = createProviderCredits()
     const withStatus = Object.entries(table)
       .filter(([, impl]) => impl.fetchStatus !== undefined)
       .map(([id]) => id)
       .sort()
-    expect(withStatus).toEqual(['buddy', 'minimax', 'minimaxintl', 'qwenwork', 'workbuddy'])
+    expect(withStatus).toEqual(['buddy', 'minimax', 'minimaxintl', 'qwenwork', 'qwenworkintl', 'workbuddy'])
   })
 
   it('★ 余额查询优先走**传入的 auth 实例**（它可能带注入的 fetchImpl）', async () => {

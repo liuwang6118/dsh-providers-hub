@@ -1390,12 +1390,7 @@ export const PROVIDER_REGISTRY: readonly ProviderDescriptor[] = Object.freeze([
     displayName: '千问办公 (国际版)',
     logoClass: 'qwenwork',
     // settingsNamespace 刻意不写：新渠道不进 ≤0.1.6 老契约 20 家清单（provider-registry.spec.ts 硬断言）
-    // ⚠️ 本 fork 2026-12-28 实测：国际站 `qwenwork.ai` 的
-    //   `/api/marketing/v1/campaigns/task-center/tasks` 恒回 404（空响应体），
-    //   与国内站 `qwenwork.cn` 同路径返回 401 JWT 鉴权失败形成对照 ⇒
-    //   国际站未投放任务中心，不能声明 `dailyCheckin: true`（否则「一键领取积分」
-    //   按钮与自动签到会持续报 404）。
-    credits: { balance: true, dailyCheckin: false },
+    credits: { balance: true, dailyCheckin: true },
     creditPackages: true,
     rateLimit: true,
     channel: true,
