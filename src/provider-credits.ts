@@ -1528,36 +1528,6 @@ export function createProviderCredits(
         )
         return r.balance === null ? fail(r.error ?? '余额查询失败') : ok(r.balance)
       },
-      // 同国内站：只读 `fetchStatus` 预检今日额度；失败返回 null 时骨架回退内部 claim 判断。
-      fetchStatus: async (credential, call) => {
-        try {
-          const prog = await createQwenworkTaskCheckin(
-            QWENWORKINTL,
-            getChannelFetcher(QWENWORKINTL.id, call?.accountId ?? ''),
-          ).status(credential as QwenworkCredential, { accountId: call?.accountId })
-          return {
-            active: prog.active,
-            todayCheckedIn: prog.coversToday,
-            streakDays: 0,
-            dailyCredit: 0,
-            todayCredit: 0,
-            isStreakDay: false,
-            totalCredits: 0,
-            checkinDates: [],
-            activityName: '千问办公每日任务',
-            themeName: '',
-            endTime: '',
-          }
-        } catch {
-          // 预检失败返回 null（绝不抛出），让骨架继续走 claim 兜底。
-          return null
-        }
-      },
-      claim: (credential, entry) =>
-        createQwenworkTaskCheckin(QWENWORKINTL, getChannelFetcher(QWENWORKINTL.id, entry.id)).claim(
-          credential as QwenworkCredential,
-        ),
-      precheckStatus: true,
     },
     agnescode: {
       fetchBalanceDetailed: async (credential, call) =>

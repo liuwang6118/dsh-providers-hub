@@ -273,7 +273,9 @@ describe('签到能力：registry 声明与 runtime 实现必须一致', () => {
     // ⚠️ 这两条来自两个不同 PR（#87 / #88），各自只把自己的那一家算进 18 ——
     //    合并后两家都在，所以是 19。改这里的数字前先跑一遍本用例。
     // ⚠️ doubao（豆包）已翻 `channel: true` 并接入 runtime（`credits` 含 `claim`）⇒ 19 → 20。
-    expect(checked.length, '没有任何渠道被检查 = 本用例什么都没守').toBe(22)
+    // ⚠️ 2026-12-28（本 fork）：qwenworkintl 国际站任务中心端点实测 404，
+    //    `dailyCheckin` 改为 false ⇒ 22 → 21。
+    expect(checked.length, '没有任何渠道被检查 = 本用例什么都没守').toBe(21)
 
     /**
      * ⚠️⚠️ **只数数量挡不住「删一家 + 加一家」** —— 数量不变就静默通过，
@@ -1260,36 +1262,37 @@ describe('★ loomy 的 claim 返回 coversToday 语义与旧循环一致', () =
 // 六、千问双站 precheckStatus / fetchStatus（Task 5 只读预检接线）
 // ─────────────────────────────────────────────────────────────────────────────
 
-describe('★ 千问双站 precheckStatus 为 true 时具备 fetchStatus', () => {
-  it('qwenwork / qwenworkintl 在真实装配下 precheckStatus=true 且 fetchStatus 为函数', () => {
+describe('★ 千问国内站 precheckStatus 为 true 时具备 fetchStatus', () => {
+  it('qwenwork 在真实装配下 precheckStatus=true 且 fetchStatus 为函数；qwenworkintl 无签到', () => {
     applyOnce()
-    for (const id of ['qwenwork', 'qwenworkintl']) {
-      const credits = runtimeOf(id)?.credits
-      expect(credits, `${id} 应在 provider-credits 表中注册`).toBeDefined()
-      expect(credits?.precheckStatus, `${id} 必须开启只读预检`).toBe(true)
-      expect(typeof credits?.fetchStatus, `${id} 必须提供 fetchStatus`).toBe('function')
-    }
+    const cn = runtimeOf('qwenwork')?.credits
+    expect(cn, 'qwenwork 应在 provider-credits 表中注册').toBeDefined()
+    expect(cn?.precheckStatus, 'qwenwork 必须开启只读预检').toBe(true)
+    expect(typeof cn?.fetchStatus, 'qwenwork 必须提供 fetchStatus').toBe('function')
+    // 国际站任务中心端点实测 404，未投放签到
+    const intl = runtimeOf('qwenworkintl')?.credits
+    expect(intl?.precheckStatus).toBeFalsy()
+    expect(intl?.fetchStatus).toBeUndefined()
+    expect(intl?.claim).toBeUndefined()
   })
 
-  it('fetchStatus 预检抛异常时千问双站均返回 null 而不抛出（骨架回退 claim 兜底）', async () => {
+  it('fetchStatus 预检抛异常时千问国内站返回 null 而不抛出（骨架回退 claim 兜底）', async () => {
     applyOnce()
     const saved = globalThis.fetch
     try {
       vi.stubGlobal('fetch', async () => new Response('boom', { status: 500 }))
-      for (const id of ['qwenwork', 'qwenworkintl']) {
-        const credits = runtimeOf(id)?.credits
-        expect(credits?.fetchStatus, `${id} 应有 fetchStatus`).toBeTypeOf('function')
-        const credential = {
-          access_token: 't-' + id,
-          refresh_token: 'r-' + id,
-          expires_at: Date.now() + 3600_000,
-          client_id: 'c',
-          redirect_uri: 'd',
-          site: id === 'qwenwork' ? 'cn' : 'intl',
-        }
-        const result = await credits!.fetchStatus!(credential, { accountId: `${id}-1` } as never)
-        expect(result, `${id} 预检失败应返回 null 而非抛出`).toBeNull()
+      const credits = runtimeOf('qwenwork')?.credits
+      expect(credits?.fetchStatus, 'qwenwork 应有 fetchStatus').toBeTypeOf('function')
+      const credential = {
+        access_token: 't-qwenwork',
+        refresh_token: 'r-qwenwork',
+        expires_at: Date.now() + 3600_000,
+        client_id: 'c',
+        redirect_uri: 'd',
+        site: 'cn',
       }
+      const result = await credits!.fetchStatus!(credential, { accountId: 'qwenwork-1' } as never)
+      expect(result, '预检失败应返回 null 而非抛出').toBeNull()
     } finally {
       vi.stubGlobal('fetch', saved)
     }

@@ -34,14 +34,21 @@ describe('★ registry 声明', () => {
       expect(d?.channel).toBe(true)
       expect(d?.id).toMatch(/^[a-z]+$/)
     })
-    it(id + ' 能力位：dailyCheckin=true、onboardingTasks 关闭、balance=true', () => {
-      const d = descriptorOf(id)
-      expect(d?.credits.dailyCheckin).toBe(true)
-      expect(d?.credits.onboardingTasks).toBeFalsy()
-      expect(d?.credits.balance).toBe(true)
-      expect(creditCapabilitiesOf()[id]?.dailyCheckin).toBe(true)
-    })
   }
+  it('qwenwork 能力位：dailyCheckin=true、onboardingTasks 关闭、balance=true', () => {
+    const d = descriptorOf('qwenwork')
+    expect(d?.credits.dailyCheckin).toBe(true)
+    expect(d?.credits.onboardingTasks).toBeFalsy()
+    expect(d?.credits.balance).toBe(true)
+    expect(creditCapabilitiesOf().qwenwork?.dailyCheckin).toBe(true)
+  })
+  it('★ qwenworkintl 能力位：dailyCheckin=false（国际站无任务中心端点，HTTP 404）', () => {
+    const d = descriptorOf('qwenworkintl')
+    expect(d?.credits.dailyCheckin).toBe(false)
+    expect(d?.credits.onboardingTasks).toBeFalsy()
+    expect(d?.credits.balance).toBe(true)
+    expect(creditCapabilitiesOf().qwenworkintl?.dailyCheckin).toBe(false)
+  })
 })
 
 describe('★ 账号 ref 前缀映射', () => {
@@ -58,14 +65,18 @@ describe('★ 聚合通道与表项', () => {
     const block = blockMatch?.[1] ?? ''
     expect(block).toMatch(/['"]qwenwork['"]\s*,\s*['"]qwenworkintl['"]/)
   })
-  it('createProviderCredits 表含两个 key 且实现每日签到 claim 与只读 fetchStatus 预检', () => {
+  it('createProviderCredits 表：仅国内站实现每日签到 claim 与只读 fetchStatus 预检', () => {
     const credits = createProviderCredits({} as never)
     for (const id of ['qwenwork', 'qwenworkintl']) {
       expect(credits[id]).toBeDefined()
-      expect(typeof credits[id].claim).toBe('function')
-      expect(typeof credits[id].fetchStatus).toBe('function')
-      expect(credits[id].precheckStatus).toBe(true)
     }
+    expect(typeof credits.qwenwork.claim).toBe('function')
+    expect(typeof credits.qwenwork.fetchStatus).toBe('function')
+    expect(credits.qwenwork.precheckStatus).toBe(true)
+    // 国际站未投放任务中心，不能接线 claim / fetchStatus（否则一键领取积分恒报 404）
+    expect(credits.qwenworkintl.claim).toBeUndefined()
+    expect(credits.qwenworkintl.fetchStatus).toBeUndefined()
+    expect(credits.qwenworkintl.precheckStatus).toBeUndefined()
   })
   it('createProviderOnboarding 表不含千问（新手任务已迁移每日签到域）', () => {
     const onboarding = createProviderOnboarding()
@@ -303,9 +314,9 @@ describe('F1 index.ts 千问 getAccessToken 与 refresh 回调（行为级）', 
 })
 
 describe('★ provider-credits.ts 千问双站开启只读预检', () => {
-  it('qwenwork / qwenworkintl 条目均声明 fetchStatus 与 precheckStatus: true', () => {
+  it('仅 qwenwork 声明 fetchStatus 与 precheckStatus: true（国际站无任务中心）', () => {
     expect(pcSrc).toMatch(/\bqwenwork:\s*\{[\s\S]*?fetchStatus:\s*async[\s\S]*?precheckStatus:\s*true/)
-    expect(pcSrc).toMatch(/\bqwenworkintl:\s*\{[\s\S]*?fetchStatus:\s*async[\s\S]*?precheckStatus:\s*true/)
+    expect(pcSrc).not.toMatch(/\bqwenworkintl:\s*\{[\s\S]*?fetchStatus:\s*async[\s\S]*?precheckStatus:\s*true/)
   })
 })
 
