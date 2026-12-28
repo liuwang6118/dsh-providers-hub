@@ -1176,9 +1176,10 @@ describe('TRAE token_usage → TokenUsage 口径', () => {
   /** 第 2 次（同前缀复用）：实测原始报文，命中 4864。 */
   const REUSED = { ...COLD, completion_tokens: 2, total_tokens: 4896, cache_read_input_tokens: 4864, reasoning_tokens: 0 }
 
-  it('★ 命中时上报 cacheReadTokens（缺陷的直接回归）', () => {
+  it('★ 命中时上报 cacheReadTokens 与 totalTokens（#288）', () => {
     const usage = traeUsageFromTokenUsage(REUSED)
     expect(usage.cacheReadTokens).toBe(4864)
+    expect(usage.totalTokens).toBe(4896)
   })
 
   it('保留明确上报的 0，未上报时省略缓存计数', () => {
@@ -1209,6 +1210,44 @@ describe('TRAE token_usage → TokenUsage 口径', () => {
     expect(usage.cacheReadTokens).toBe(200)
     expect(usage.cacheWriteTokens).toBe(300)
     expect(usage.inputTokens).toBe(1000 - 200 - 300)
+    expect(usage.totalTokens).toBe(1010)
+  })
+
+  it('cache_creation_input_tokens=0 时不得输出 cacheWriteTokens 键（有 cached / 无 cached 两态）', () => {
+    // 守卫 M20e：去掉 `> 0` 门会让 0 被输出。
+    for (const extra of [{ cache_read_input_tokens: 200 }, {}] as Array<{ cache_read_input_tokens?: number }>) {
+      const usage = traeUsageFromTokenUsage({
+        prompt_tokens: 1000, completion_tokens: 10, cache_creation_input_tokens: 0, ...extra,
+      })
+      expect(usage).not.toHaveProperty('cacheWriteTokens')
+      expect(usage.inputTokens).toBe(1000 - (extra.cache_read_input_tokens ?? 0))
+      expect(usage.totalTokens).toBe(1010)
+    }
+  })
+
+  it('只有 write 没有 read 时仍读到 write 并扣除', () => {
+    const usage = traeUsageFromTokenUsage({
+      prompt_tokens: 1000, completion_tokens: 10, cache_creation_input_tokens: 5,
+    })
+    expect(usage).toEqual({
+      inputTokens: 995,
+      outputTokens: 10,
+      cacheWriteTokens: 5,
+      totalTokens: 1010,
+    })
+    expect(usage).not.toHaveProperty('cacheReadTokens')
+  })
+
+  it('read + write > prompt 时 total 必须用钳位后的 input（X5）', () => {
+    // 若 total 写成 prompt + output 会得到 110；钳位后应为 0 + 10 + 80 + 50 = 140。
+    const usage = traeUsageFromTokenUsage({
+      prompt_tokens: 100, completion_tokens: 10,
+      cache_read_input_tokens: 80, cache_creation_input_tokens: 50,
+    })
+    expect(usage.inputTokens).toBe(0)
+    expect(usage.totalTokens).toBe(140)
+    expect(usage.totalTokens).toBe(usage.inputTokens + usage.outputTokens
+      + (usage.cacheReadTokens ?? 0) + (usage.cacheWriteTokens ?? 0))
   })
 
   it('上游字段矛盾（命中 + 写入 > 总量）时钳到 0，不下发负数', () => {
@@ -1219,11 +1258,11 @@ describe('TRAE token_usage → TokenUsage 口径', () => {
   })
 
   it('字段缺失/非法时按 0 兜底且不抛错', () => {
-    expect(traeUsageFromTokenUsage({})).toEqual({ inputTokens: 0, outputTokens: 0 })
+    expect(traeUsageFromTokenUsage({})).toEqual({ inputTokens: 0, outputTokens: 0, totalTokens: 0 })
     const usage = traeUsageFromTokenUsage({
       prompt_tokens: 'x', completion_tokens: null, cache_read_input_tokens: Number.NaN, reasoning_tokens: -5,
     })
-    expect(usage).toEqual({ inputTokens: 0, outputTokens: 0 })
+    expect(usage).toEqual({ inputTokens: 0, outputTokens: 0, totalTokens: 0 })
     expect(usage).not.toHaveProperty('reasoningTokens')
   })
 

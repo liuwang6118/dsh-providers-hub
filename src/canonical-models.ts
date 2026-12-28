@@ -102,12 +102,16 @@ const PRIMARY_CHANNEL: Readonly<Record<string, 'id' | 'name'>> = Object.freeze({
   //    **永远看不到 accio**（症状是静默的：它只是不在候选表里）。
   //    ⚠️ 判据同 qoder：**该渠道的 id 对人类与其它渠道都无信息**，不是「哪个方便」。
   accio: 'name',
-  // ⚠️ 腾讯 Marvis（2026-11-09）：与 qoder / accio **同因**，且理由更强 ——
-  //    它的 id 是**槽位名**（2026-11-14 起是 `deepseek-v4-pro-external`，
-  //    此前是 `main-auto`），一个服务端路由保证，实测落到真实模型
-  //    `deepseek-v4-1-flash-261017` ⇒ id 本身**不携带模型身份**，且会随上游
-  //    路由策略变化。真名只在展示名里（`DeepSeek V4.1 Flash`）⇒ 必须走 name
-  //    通道（换槽位不影响键）。
+  // ⚠️ 腾讯 Marvis（2026-11-09）：与 qoder / accio **同因** —— 它的 id 是
+  //    **槽位名**（服务端路由名，不是真实模型 id），本身不携带模型身份，且会随
+  //    上游路由策略变化。2026-12-23 目录对齐 magpie 插件后 11 个槽位的展示名
+  //    等于槽位 id（不再有 `DeepSeek V4.1 Flash` 这个人类展示名），name 通道与
+  //    id 通道结果相同。
+  //    ⚠️ **不登记 `CANONICAL_OVERRIDES`**：曾按 2026-11-14 旧探针把
+  //    `deepseek-v4-pro-external` / `main-auto` 映射到 `deepseek-v4-1-flash`，
+  //    二轮审查指出旧探针不足以证明对齐 magpie 新目录后的等价（且把 pro-external
+  //    并进 flash 与命名相悖）⇒ 已撤回。当前 11 个槽位各自成独立虚拟模型；
+  //    将来若要归并，必须逐槽实测 `response.model` 后再逐条登记。
   marvis: 'name',
 })
 
@@ -143,15 +147,43 @@ export function channelOf(provider: string): 'id' | 'name' {
  * 没有点号，保持 `deepseek-v4-flash`，两者**仍然不同**。真正会混淆的是
  * 「删掉点号」（`v41` vs `v4`），本函数不做那件事。
  */
-export function normalizeModelKey(raw: string): string {
-  let s = raw.trim().toLowerCase()
+export function normalizeModelKey(raw: string, keepFreeSuffix = true): string {
+  const original = raw.trim().toLowerCase()
+  let s = original
   const slash = s.lastIndexOf('/')
   if (slash >= 0) s = s.slice(slash + 1)
-  s = s.replace(/:free$/, '')
+  // 免费标识先剥下做归一，最后统一以 `-free` 挂回，保证免费与付费分池。
+  const wasColonFree = s.endsWith(':free')
+  if (wasColonFree) s = s.slice(0, -':free'.length)
   s = s.replace(/^sn-/, '')
   s = s.replace(/\./g, '-')
   s = s.replace(/\s+/g, '-')
+  if (keepFreeSuffix
+    && (wasColonFree || original.startsWith('cline-free/'))
+    && !s.endsWith('-free')) {
+    s = `${s}-free`
+  }
   return s
+}
+
+/**
+ * 识别「显式免费模型」的命名形态（`:free` 后缀、`cline-free/` 命名空间、`-free` 后缀）。
+ *
+ * ⚠️ 只按**模型 id 的字面免费标识**判定（不靠展示名里的「免费」字样——raccoon 的
+ * 「限免中」与「免费」文案可能随活动变化）。调用方若有 `isFree === true` 也可显式传。
+ */
+export function isExplicitFreeModelId(realId: string): boolean {
+  const s = realId.trim().toLowerCase()
+  if (s.includes('cline-free/')) return true
+  if (s.endsWith(':free')) return true
+  const slash = s.lastIndexOf('/')
+  const tail = slash >= 0 ? s.slice(slash + 1) : s
+  return tail.endsWith('-free')
+}
+
+/** 把基础键包装成免费变体键（已带 `-free` 则幂等）。 */
+function asFreeKey(baseKey: string): string {
+  return baseKey.endsWith('-free') ? baseKey : `${baseKey}-free`
 }
 
 /**
@@ -540,9 +572,21 @@ export function canonicalKeyFor(
   provider: string,
   realId: string,
   realName: string,
+  options?: { isFree?: boolean },
 ): { key: string; via: 'id' | 'name' | 'patch' } | undefined {
-  const idKey = normalizeModelKey(realId)
-  if (EXCLUDED_ALIASES.has(realId) || EXCLUDED_ALIASES.has(idKey)) return undefined
+  // 免费模型与付费模型**分池**（2026-12-24 用户定案：「使用免费模型的时候不会使用
+  // 同供应商的付费模型，反之亦然」）。免费形态统一映射到 `<基础键>-free` 虚拟模型，
+  // 既与付费虚拟模型彻底隔离，又允许不同渠道的免费模型在同一免费池内轮换。
+  const explicitFree = options?.isFree === true || isExplicitFreeModelId(realId)
+  // 补丁与排除集都按「基础键」（去掉 `:free` / `cline-free/` 修饰）匹配，匹配后
+  // 若 `explicitFree` 再把结果包成 `-free`，避免 `zai_...:free` 与 `zai_...` 撞成两条。
+  const baseForMatch = normalizeModelKey(
+    explicitFree ? realId.replace(/cline-free\//i, '').replace(/:free$/i, '') : realId,
+  ).replace(/-free$/, '') || normalizeModelKey(realId)
+  const idKey = baseForMatch
+  if (EXCLUDED_ALIASES.has(realId) || EXCLUDED_ALIASES.has(idKey) || EXCLUDED_ALIASES.has(normalizeModelKey(realId))) {
+    return undefined
+  }
 
   // ⚠️ **必须用 `Object.hasOwn` 收窄**（真实缺陷，全分支终审 M9）：这两张表都是
   // 普通对象字面量 ⇒ 原型链上可命中 `constructor` / `toString` / `valueOf` /
@@ -579,14 +623,15 @@ export function canonicalKeyFor(
       ? providerPatch[realId]
       : Object.entries(providerPatch).find(([patchId]) => normalizeModelKey(patchId) === idKey)?.[1]
   if (patched !== undefined) {
-    return EXCLUDED_ALIASES.has(patched) ? undefined : { key: patched, via: 'patch' }
+    const key = explicitFree ? asFreeKey(patched) : patched
+    return EXCLUDED_ALIASES.has(key) ? undefined : { key, via: 'patch' }
   }
 
   const nameKey = normalizeNameKey(realName)
   // ⚠️ name 通道算出的键也要过排除集（理由见上方长注释）。
   const chosen = channelOf(provider) === 'name' && nameKey.length > 0 && nameKey !== idKey
-    ? { key: nameKey, via: 'name' as const }
-    : { key: idKey, via: 'id' as const }
+    ? { key: explicitFree ? asFreeKey(nameKey) : nameKey, via: 'name' as const }
+    : { key: explicitFree ? asFreeKey(idKey) : idKey, via: 'id' as const }
   // 兜底：任何候选键落在排除集里（含 `auto`）一律不归入任何虚拟模型。
   if (EXCLUDED_ALIASES.has(chosen.key)) return undefined
   return chosen
@@ -602,9 +647,12 @@ export function canonicalKeyFor(
  */
 const CANONICAL_NAMES: Readonly<Record<string, string>> = Object.freeze({
   'deepseek-v4-1-flash': 'DeepSeek V4.1 Flash',
+  'deepseek-v4-1-flash-1214': 'DeepSeek V4.1 Flash 1214',
+  'deepseek-v4-1-flash-sg': 'DeepSeek V4.1 Flash SG',
   'deepseek-v4-flash': 'DeepSeek V4 Flash',
   'deepseek-v4-flash-0731': 'DeepSeek V4 Flash 0731',
   'deepseek-v4-pro': 'DeepSeek V4 Pro',
+  'deepseek-v4-pro-official': 'DeepSeek V4 Pro Official',
   'deepseek-flash': 'DeepSeek Flash',
   'glm-5-3': 'GLM-5.3',
   'glm-5-3-flash': 'GLM-5.3-Flash',

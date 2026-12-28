@@ -72,11 +72,11 @@ it('共 24 条（23 个真渠道 + aggregate；codely 2026-10-22 已翻 channel:
     //（`ia - ii === 1` / `ii - im === 1`），插在两者之间会把它们挤开 ⇒ 直接红。
     // 2026-12-12: deveco（DevEco Code，本 fork）接入 -> 36 -> 37（同批 channel 35 -> 36）。
     //    声明位置在 qurwork 之后、marvis 之前（不动上面那条「marvis 紧邻 magicrew」）。
-    expect(PROVIDER_REGISTRY).toHaveLength(37)
+    expect(PROVIDER_REGISTRY).toHaveLength(39)
     // doubao（豆包）已翻 `channel: true` 接入聚合路由，故 channel 计数 33 -> 34。
     // QuWork（2026-12-08）接入后 34 -> 35。
     // DevEco Code（2026-12-12）接入后 35 -> 36。
-    expect(PROVIDER_REGISTRY.filter((d) => d.channel).length).toBe(36)
+    expect(PROVIDER_REGISTRY.filter((d) => d.channel).length).toBe(38)
     expect(
       PROVIDER_REGISTRY.find((d) => d.id === 'codely')?.channel,
       'codely 已接线完成，必须是 channel: true（否则它的模型永不进聚合目录）',
@@ -84,34 +84,35 @@ it('共 24 条（23 个真渠道 + aggregate；codely 2026-10-22 已翻 channel:
   })
 
   /**
-   * ⚠️⚠️ **声明序 = 设置页左栏的默认渲染序**（2026-10-17，用户报障）。
+   * ⚠️ **声明序 = 注册表的登记顺序**（PR #276 起不再决定设置页左栏顺序）。
    *
-   * 未自定义 `providerOrder` 时，左栏完全按 `PROVIDER_REGISTRY` 的**声明序**
-   * 渲染（`sortOpenProvidersByOrder` 对空序是恒等函数）；而已关闭组**恒按声明序
-   * 沉底**、永不被自定义序覆盖。
+   * 左侧 rail 现在由 `buildRailSections` 按显示名排序（见 PR #276），**不再**消费
+   * `PROVIDER_REGISTRY` 的声明序，也不消费弹窗的 `providerOrder`；声明序只作为
+   * 注册表的登记顺序（弹窗兜底顺序）保留。下面几条仍守相对位置约定（新增
+   * provider 插在 aggregate 之前等），但**不要**再把它们读成「左栏渲染序」。
    *
    * ⚠️ 本条守的是**相对位置**而非绝对下标：新增 provider 时下标必然漂移，
    * 钉死数字会变成「必然过期」的快照（仓库对这类魔数断言有明确教训）。
    *
    * 需求：ModelScope 的设置标签应排在**聚合之上**。
    */
-  it('★ modelscope 的声明序在 aggregate 之前（设置页左栏的默认渲染序）', () => {
+  it('★ modelscope 的声明序在 aggregate 之前（注册表登记顺序约定；左栏已按名称排序）', () => {
     const ids = PROVIDER_REGISTRY.map((d) => d.id)
     const im = ids.indexOf('modelscope')
     const ia = ids.indexOf('aggregate')
     expect(im, 'registry 里找不到 modelscope').toBeGreaterThan(-1)
     expect(ia, 'registry 里找不到 aggregate').toBeGreaterThan(-1)
-    expect(im, 'ModelScope 必须排在聚合之上，否则它在左栏会被排到聚合下面')
+    expect(im, 'ModelScope 的登记位置必须在 aggregate 之前')
       .toBeLessThan(ia)
   })
 
   /**
    * ⚠️ 需求：magicrew 的设置标签应排在**聚合之上**（= 倒数第二）。
    *
-   * 与 modelscope 那条同因同形（未自定义 `providerOrder` 时，左栏完全按
-   * `PROVIDER_REGISTRY` 的**声明序**渲染）。守相对位置而非绝对下标。
+   * 与 modelscope 那条同因同形（登记位置约定；左栏自 PR #276 起按显示名排序，
+   * 与声明序无关）。守相对位置而非绝对下标。
    */
-  it('★ magicrew / magicrewintl 的声明序在 aggregate 之前（= 倒数第二、倒数第三）', () => {
+  it('★ magicrew / magicrewintl 的声明序在 aggregate 之前（注册表登记顺序约定）', () => {
     const ids = PROVIDER_REGISTRY.map((d) => d.id)
     const im = ids.indexOf('magicrew')
     const ii = ids.indexOf('magicrewintl')
@@ -119,9 +120,9 @@ it('共 24 条（23 个真渠道 + aggregate；codely 2026-10-22 已翻 channel:
     expect(im, 'registry 里找不到 magicrew').toBeGreaterThan(-1)
     expect(ii, 'registry 里找不到 magicrewintl').toBeGreaterThan(-1)
     expect(ia, 'registry 里找不到 aggregate').toBeGreaterThan(-1)
-    expect(im, 'Magicrew 必须排在聚合之上，否则它在左栏会被排到聚合下面').toBeLessThan(ia)
-    // ⚠️ 2026-11-01 加国际版后，两站都必须排在聚合之上（左栏按声明序渲染）。
-    expect(ii, 'MagiCrew 国际版必须排在聚合之上').toBeLessThan(ia)
+    expect(im, 'Magicrew 的登记位置必须在 aggregate 之前').toBeLessThan(ia)
+    // ⚠️ 2026-11-01 加国际版后，两站都必须排在聚合之前（登记位置约定）。
+    expect(ii, 'MagiCrew 国际版的登记位置必须在 aggregate 之前').toBeLessThan(ia)
     // 反面：两站必须**紧邻**地贴在 aggregate 之前（不是「排在前面某处」）——
     // 国际版紧邻 aggregate（倒数第二），国内版紧邻国际版（两站成组）。
     // ⚠️ 守的是**相对位置**而非绝对下标：新增 provider 时下标必然漂移。
@@ -129,36 +130,90 @@ it('共 24 条（23 个真渠道 + aggregate；codely 2026-10-22 已翻 channel:
     expect(ii - im, '国际版必须紧邻国内版之后（两站成组）').toBe(1)
   })
 
-  it('★ marvis 的声明序在 aggregate 之前（设置页左栏的默认渲染序）', () => {
-    // 未自定义 `providerOrder` 时左栏完全按声明序渲染（`sortOpenProvidersByOrder`
-    // 对空序是恒等函数）⇒ 插在 `aggregate` 之后会让它在左栏落到聚合下面。
+  it('★ marvis 的声明序在 aggregate 之前（注册表登记顺序约定）', () => {
+    // 登记位置约定（不再决定左栏顺序；左栏自 PR #276 起按显示名排序）。
     const ids = PROVIDER_REGISTRY.map((d) => d.id)
     const im = ids.indexOf('marvis')
     const ia = ids.indexOf('aggregate')
     expect(im, 'registry 里找不到 marvis').toBeGreaterThan(-1)
     expect(ia, 'registry 里找不到 aggregate').toBeGreaterThan(-1)
-    expect(im, 'Marvis 必须排在聚合之上').toBeLessThan(ia)
+    expect(im, 'Marvis 的登记位置必须在 aggregate 之前').toBeLessThan(ia)
     // ⚠️ 守的是**相对位置**而非绝对下标：新增 provider 时下标必然漂移。
     //    插在 magicrew 之前（两站成组紧贴 aggregate，见上一条用例）。
     expect(ids.indexOf('magicrew') - im, 'Marvis 必须紧邻 magicrew 之前').toBe(1)
   })
 
-  it('★ 真实排出的左栏顺序与声明序一致（复刻客户端排序口径，非源码断言）', async () => {
-    // ⚠️ 真跑客户端的排序纯函数：只测 registry 的相对位置不足以覆盖
-    //    「用户已自定义过 providerOrder」这条路径（未出现在序里的项按声明序补后）。
-    const { sortOpenProvidersByOrder } = await import('../../plugin-src/client/provider-toggle.js')
-    const ids = PROVIDER_REGISTRY.map((d) => ({ id: d.id }))
-    // 复刻本机实测的 providerOrder：自定义但**不含** aggregate / modelscope
-    const order = ['codearts', 'buddy', 'workbuddy', 'lobsterai', 'trae', 'cline',
-      'loomy', 'raccoon', 'minimax', 'zcode', 'opencode', 'gemini', 'qoder', 'qodercn']
-    const sorted = sortOpenProvidersByOrder(ids, order).map((p) => p.id)
-    expect(sorted.indexOf('modelscope'),
-      `实际左栏顺序：${sorted.join(' → ')}`).toBeLessThan(sorted.indexOf('aggregate'))
+  it('★ 真实排出的左栏顺序按显示名排序，与注册表声明序无关（复刻客户端排序口径，非源码断言）', async () => {
+    // PR #276：左侧 rail 由 buildRailSections → compareRailNames 排序，不再消费
+    // 声明序或 providerOrder（弹窗拖拽只影响弹窗）。真跑客户端的排序纯函数。
+    const { buildRailSections } = await import('../../plugin-src/client/provider-toggle.js')
+    const view = buildRailSections(PROVIDER_REGISTRY, {})
+    expect(view.pinned.map((p: { id: string }) => p.id)).toEqual(['aggregate'])
+    const sorted = view.channels.map((p: { id: string }) => p.id)
+    const declared = PROVIDER_REGISTRY.filter((d) => d.id !== 'aggregate').map((d) => d.id)
+    expect(sorted, `实际左栏顺序：${sorted.join(' → ')}`).not.toEqual(declared)
+    expect(sorted).toHaveLength(declared.length)
+    // Qoder 中国版必须排在 Qoder 之前（真实注册表的同名站点回归，F1）。
+    expect(sorted.indexOf('qodercn')).toBeLessThan(sorted.indexOf('qoder'))
   })
 
   it('descriptorOf 按 id 取；未知返回 undefined', () => {
     expect(descriptorOf('buddy')?.label).toBe('CodeBuddy (腾讯)')
     expect(descriptorOf('nope')).toBeUndefined()
+  })
+
+  it('★ 渠道命名规范：去国内地域后缀、国际版后缀统一为 (国际版)、双站排序国内在前', async () => {
+    /**
+     * ⚠️ **`label` 与 `displayName` 必须同时判**（2026-12-27 对抗审计 M3/M13 实测）：
+     * 只判 `label` 时，把 `magicrewintl.displayName` 改回 `MagiCrew`（与 label 分叉）
+     * 全仓 17642 条用例零红 —— 而 `displayName` 会被写进 `nickname`、进 UI。
+     */
+    for (const d of PROVIDER_REGISTRY) {
+      for (const [field, value] of [['label', d.label], ['displayName', d.displayName]] as const) {
+        if (typeof value !== 'string' || value.length === 0) continue
+        expect(value, `${d.id} 的 ${field} 不得含国内地域后缀或不统一国际后缀`)
+          .not.toMatch(/\((中国版|国内版|国际)\)|国际站/)
+      }
+    }
+    /**
+     * ⚠️ intl 名单**从 registry 派生**，不再手抄（手抄是必然漂移的快照；本仓纪律）。
+     * 派生规则：`id` 以 `intl` 结尾，另加两个**历史特例**（id 早于 `intl` 约定）：
+     * `workbuddy`（CodeBuddy 的国际版）与 `qoder`（Qoder 的国际版，国内版叫 `qodercn`）。
+     * ⚠️ 特例只有这两个；新增国际渠道请直接用 `<name>intl` 命名，别再往这里加。
+     */
+    const derivedIntl = PROVIDER_REGISTRY
+      .map(d => d.id)
+      .filter(id => id.endsWith('intl') || id === 'workbuddy' || id === 'qoder')
+    expect(derivedIntl.length, '派生出的国际版条目数应 ≥ 9').toBeGreaterThanOrEqual(9)
+    for (const id of derivedIntl) {
+      expect(descriptorOf(id)?.label, `${id} 必须以 (国际版) 结尾`).toMatch(/ \(国际版\)$/)
+      expect(descriptorOf(id)?.displayName, `${id} 的 displayName 也必须以 (国际版) 结尾`)
+        .toMatch(/ \(国际版\)$/)
+    }
+    /**
+     * ⚠️ **反向断言**（M4 无牙的直接原因）：非国际条目**不得**带 `(国际版)`。
+     * 少了这条，给单站渠道（例如 `codearts`）加个 `(国际版)` 全仓零红。
+     */
+    for (const d of PROVIDER_REGISTRY) {
+      if (derivedIntl.includes(d.id)) continue
+      expect(d.label, `${d.id} 不是国际站，不得带 (国际版)`).not.toMatch(/\(国际版\)/)
+      expect(d.displayName ?? '', `${d.id} 的 displayName 不得带 (国际版)`)
+        .not.toMatch(/\(国际版\)/)
+    }
+    const { buildRailSections } = await import('../../plugin-src/client/provider-toggle.js')
+    const sorted = buildRailSections(PROVIDER_REGISTRY, {}).channels.map((p: { id: string }) => p.id)
+    const pairs: Array<[string, string]> = [
+      ['qodercn', 'qoder'],
+      ['minimax', 'minimaxintl'],
+      ['today', 'todayintl'],
+      ['monkeycode', 'monkeycodeintl'],
+      ['agnescode', 'agnescodeintl'],
+      ['autoclaw', 'autoclawintl'],
+      ['qwenwork', 'qwenworkintl'],
+    ]
+    for (const [cn, intl] of pairs) {
+      expect(sorted.indexOf(cn), `${cn} 必须排在 ${intl} 之前`).toBeLessThan(sorted.indexOf(intl))
+    }
   })
 })
 
@@ -340,7 +395,7 @@ describe('从 registry 派生的能力表与既有断言逐条相等', () => {
     ])
   })
 
-  it('rateLimit === false 恰好是 10 家（loomy 2026-12-17 修正后退出；magicrewintl 2026-11-01 加入；codely 2026-10-20 接线后退出；deveco 2026-12-12 加入）', () => {
+  it('rateLimit === false 恰好是 9 家（loomy 2026-12-17 修正后退出；magicrewintl 2026-11-01 加入；codely 2026-10-20 接线后退出；deveco 2026-12-24 接线后退出）', () => {
     const off = PROVIDER_REGISTRY.filter((d) => d.rateLimit === false)
       .map((d) => d.id).sort()
     // ⚠️ **理由各不相同**（见 registry 里各自的字段注释）：
@@ -383,12 +438,13 @@ describe('从 registry 派生的能力表与既有断言逐条相等', () => {
     // - magicrew（2026-10-29）：**与 astudio 同族** —— 零 `updateModelRateLimit` 写点、
   //   也不在 `probeById` 里 ⇒「重测 / 重置」两个按钮点下去是**零请求、零清除**
   //   （`account.retest` 走 `adapterForProbe` 会抛「magicrew 没有探测适配器」）。
-  // - deveco（2026-12-12）：**与 astudio / magicrew 同型同因** —— `deveco-adapter.ts`
-  //   零 `markLimited` / `updateModelRateLimit` 写点、也不在 `probeById` 里。
-  //   本家的限流是「新建上游会话」闸门（≈5 次/分钟），已由会话池
-  //   （`DEVECO.sessionTtlMs` / `newSessionMinGapMs`）与错误上的
-  //   `providerRetryAfterMs` 处理，不落池标记 ⇒ 两个按钮是零请求、零清除。
-  expect(off).toEqual(['astudio', 'autoclaw', 'autoclawintl', 'deveco', 'doubao', 'gemini', 'magicrew', 'magicrewintl', 'modelscope', 'officeace'])
+  // ⚠️ **deveco 曾在这里，2026-12-24 因 GitHub #295 退出**：`QuotaExhausted`
+  //    （账号 free quota 用尽）写 `modelRateLimits` 并换号 ⇒ 真的需要
+  //    「重测 / 重置」入口；已接上 `probeById.deveco` 与
+  //    `WRITES_RATE_LIMIT_PROVIDERS`（三处同改）。
+  //    ⚠️ `UserSessionLimitExceeded`（新会话闸）仍然不写、不换号（同码不同动作）。
+  //    ⚠️ loomy 同样不在本表：本 fork 2026-12-17 起已恢复 `rateLimit: true`（见上文）。
+  expect(off).toEqual(['astudio', 'autoclaw', 'autoclawintl', 'doubao', 'gemini', 'magicrew', 'magicrewintl', 'modelscope', 'officeace'])
   })
 
   it('accountTest === true 恰好是 gemini', () => {

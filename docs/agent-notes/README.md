@@ -1,13 +1,13 @@
 # `docs/agent-notes/` 事故史与实测约束速查索引
 
-本文件汇总 `docs/agent-notes/` 下全部 **30 份**专题笔记的高密度事故记录、实测数字、Issue/PR 编号与不可违背的工程约束（自原 `AGENTS.md` 首屏索引区无损归档，并补全此前历史截断句及缺失条目）。
+本文件汇总 `docs/agent-notes/` 下全部 **31 份**专题笔记的高密度事故记录、实测数字、Issue/PR 编号与不可违背的工程约束（自原 `AGENTS.md` 首屏索引区无损归档，并补全此前历史截断句及缺失条目）。
 
 > **使用规则**：改动某 provider 或跨渠道模块前，先在 `AGENTS.md` 第 7 章定位对应文件，再精读完整原始笔记。这里的每一条都是线上踩坑或对抗审计的实证。
 
 ## 目录
 
 - [一、通用架构、UI、网关与专题笔记（9 份）](#一通用架构ui网关与专题笔记9-份)
-- [二、各 Provider 专属协议与事故笔记（21 份）](#二各-provider-专属协议与事故笔记21-份)
+- [二、各 Provider 专属协议与事故笔记（22 份）](#二各-provider-专属协议与事故笔记22-份)
 
 ---
 
@@ -147,7 +147,7 @@
 
 ---
 
-## 二、各 Provider 专属协议与事故笔记（21 份）
+## 二、各 Provider 专属协议与事故笔记（22 份）
 
 ### `docs/agent-notes/providers-accio.md`（14 节）
 
@@ -328,8 +328,8 @@
 - **登录回调不是成功证明而是一次性 code 的兑换入口**（`MARVIS_REDIRECT_URI` 预注册改不了）：浏览器开授权页 → **Request 阶段截停**（放出去 code 就被消费，二次兑换 `-107 RC_NO_AUTH_ERR`）→ Node 侧带 **`Ual-Access-Guid` 请求头**兑换（缺 guid / 放 query 都是 `-109 RC_PARAMS_INVALID`，浏览器顶层导航带不了自定义头）
 - **guid 每号随机**（`randomBytes(16)`），复用本机 guid 会让第二个号顶掉第一个，**别把「读 svid + md5」造设备身份的实现加回来**（评审 M1 已删）
 - **额度字段是字符串数字**（`typeof === 'number'` 判据恒假 ⇒ 静默读不到）、**读不到返回 `undefined` 绝不回落 0**、**响应无任何日期字段** ⇒ 只能 `expiryUnknown`，且**没有签到**（别照抄 astudio 的四件套）
-- **`content-type` 闸门必须放行 `text/plain`**（上游对 `stream:true` 回 `text/plain; charset=utf-8` 而 body 是标准 SSE，照抄 modelscope 会把每个正常请求当风控页）、推理 UA 只能是 `AsyncOpenAI/Python 2.32.0`（换浏览器/magpie UA 报 `4100404`）、`stream_options.include_usage` 必须恒带（否则账本记 0）、工具必须包 `{type:'function',…}`
-- **注意**：目录**只有 `main-auto` 一条且无远端端点**（9 个候选全 404）、**刻意不声明 `maxTokens` 与 `reasoning.efforts`**、`claude-*` 在本账号实测 `400 4130001`
+- **`content-type` 闸门必须放行 `text/plain`**（上游对 `stream:true` 回 `text/plain; charset=utf-8` 而 body 是标准 SSE，照抄 modelscope 会把每个正常请求当风控页）、推理 UA 只能是 `AsyncOpenAI/Python 2.32.0`（换浏览器/magpie UA 报 `4100404`）、**不发 `stream_options`**（上游见它回 403 `4100404`；已真机确认删后 usage 正常下发）、工具必须包 `{type:'function',…}`
+- **2026-12-23 起**：纯 JS uskey（`src/marvis-uskey.ts`）+ qimei36 申请（`src/marvis-qimei.ts`）现签接入；目录对齐 magpie 插件 **11 个文本模型**（10 个声明 `reasoning.efforts = low/high/max`，`hunyuan-turbos-vision` 无档位；`main-auto` 现为 200k 真实槽位，旧别名 `'0'` / `deepseek-v4-1-flash-261017` 仍归一到 `deepseek-v4-pro-external`）；**不声明 `maxTokens`**（`reasoning.efforts` 已改为声明）；`claude-*` 在部分账号实测 `400 4130001`
 - **注意**：客户端 marvis **不在** `PROVIDERS_ASKING_OPTIONS` 白名单（加进去会弹成「添加 ZCode 账号」），走 `createAccount` 里独立的早退分支。
 
 ### `docs/agent-notes/providers-monkeycode.md`
@@ -434,6 +434,10 @@
 - 本层**无任何逐笔日期** ⇒ **必须置 `expiryUnknown`**（否则卡片又写「永久」）
 - `available === false` ⇒ `active:false`（不得进聚合轮换）
 - fixture 必须让 `cap ≠ remaining ≠ used+remaining`，否则 `total:cap` 改成 `total:remaining` **全绿**（初版就这么漏的）
+
+### `docs/agent-notes/trae-agent-task.md`（10 节）
+
+- **`create_agent_task` 主对话协议（2026-12-24，issue #292 PR2）** —— 旧 `llm_utils_chat` 被端点级 403 `access_rejected [U002]` 拒绝；不走 `v5/generate` 的 `solo_agent_remote` MCP 延迟加载老路（只调云端 `ToolSearch` 不出业务工具）；设备头从 `traeSOLOHeaders` 展开继承（严禁在 `trae.ts` 外写该头字符串字面量，注释也不行）；`thought` 事件 `d.thought` 才是正文；`mcp_tool_name` 必须是 map；工具结果回传末尾必须拼 `TOOL_RESULT_FOLLOWUP_NOTE` 否则重复调工具；图片走 `get_resource_upload_url` → PUT（带 `Content-CRC32`）→ commit，仅当前活动轮（含同轮工具回灌）附带、缓存 key 含 `uid`、20MiB 新上传上限在任何网络上传/缓存写入前原子校验；预缓冲阶段空断流返 200 空流触发同账号一次重试，显式无 code 报错抛 `SERVER` 绝不伪造 4011，产出后中断绝不重放
 
 ### `docs/agent-notes/providers-trae.md`（2 节）
 

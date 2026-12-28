@@ -1,13 +1,14 @@
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { describe, it, expect } from 'vitest'
+import { beforeEach, describe, it, expect } from 'vitest'
 import { credentialRef } from '@deepseek-ai/dsh-credentials'
 import { BlockAssembler, type GenerateOptions, type StreamChunk } from '@deepseek-ai/dsh-llm'
 import { doubaoAmount, doubaoQuotaWindows, doubaoSubscriptionName, doubaoRemoteModels, doubaoTagList, doubaoTagSuffix, parseDoubaoEnvelope, doubaoErrorText } from '../../src/doubao-upstream.js'
 import { DoubaoAdapter, parseDoubaoFrames, doubaoTextDeltaOf, doubaoStreamErrorOf, buildDoubaoChatBody, DOUBAO_FALLBACK_MODELS } from '../../src/doubao-adapter.js'
 import { DOUBAO_BRIEF_LIST_PATH, DOUBAO_CHAT_PATH } from '../../src/doubao-upstream.js'
 import { readCatalogCache, setCatalogCacheEnabledForTest, writeCatalogCache } from '../../src/model-catalog-cache.js'
+import { doubaoConversationKeyOf, getDoubaoConversation, resetDoubaoConversationCacheForTest } from '../../src/doubao-conversation.js'
 
 const options: GenerateOptions = {
   provider: 'doubao',
@@ -22,6 +23,25 @@ function adapterWithResponse(raw: string): DoubaoAdapter {
     fetchImpl: async () => new Response(raw, { headers: { 'Content-Type': 'text/event-stream' } }),
   })
 }
+
+/** 合成的目录响应：所选模式只有一行，item_id 由用例显式给出。 */
+function singleRowTaskCatalog(key: string, itemId: unknown, extra: Record<string, unknown> = {}) {
+  return doubaoRemoteModels({
+    mode_list: { item_list: [{
+      mode_id: '3',
+      show_reasoning_effort: true,
+      model_list: { item_list: [{
+        model_item_key: key,
+        name: 'Synthetic task model',
+        default_mode: 3,
+        item_id: itemId,
+        ...extra,
+      }] },
+    }] },
+  })
+}
+
+beforeEach(() => resetDoubaoConversationCacheForTest())
 
 describe('doubao quota parsing', () => {
   it('parses thousand-separated amounts and <1', () => {
@@ -87,7 +107,15 @@ describe('doubao model catalog parsing', () => {
     expect(disabled[0].reasoning).toBeUndefined()
   })
 
-  it('does not transfer task efforts to a default chat route, regardless of menu order', () => {
+  /**
+   * ⚠️ 2026-12-27（GitHub #331）**语义反转**：路由统一为工作模式后，
+   * `default_mode: 1` 不再把整条模型降级到对话模式 ——
+   * 工作模式菜单里的档位声明**是**这条路由的真实能力，必须保留。
+   *
+   * （旧用例名是「does not transfer task efforts to a default chat route」，
+   * 那时路由会落到 `'1'`，转移档位属于谎报能力；现在路由就是 `'3'`。）
+   */
+  it('keeps task-menu efforts now that the route is work mode, regardless of menu order', () => {
     const model = { model_item_key: 'shared', name: 'Shared', default_mode: 1 }
     const chat = { mode_id: '1', show_reasoning_effort: false, model_list: { item_list: [model] } }
     const task = { mode_id: '3', show_reasoning_effort: true, model_list: { item_list: [{
@@ -95,9 +123,190 @@ describe('doubao model catalog parsing', () => {
     }] } }
     for (const modes of [[chat, task], [task, chat]]) {
       expect(doubaoRemoteModels({ mode_list: { item_list: modes } })).toEqual([
-        { key: 'shared', name: 'Shared', modeId: '1', tags: [] },
+        {
+          key: 'shared', name: 'Shared', modeId: '3', tags: [],
+          reasoning: { efforts: [{ id: '7', name: '最高' }] },
+        },
       ])
     }
+  })
+
+  /**
+   * ⚠️⚠️ GitHub #331（2026-12-27）：上游**不只用 `mode_id` 标识工作模式菜单**。
+   *
+   * `menu_conf_v2` 里还有两种等价写法：`agent_mode: 1` 与
+   * `default_conversation_mode: 'office'`。旧实现只认 `mode_id` ⇒ 这类菜单下的
+   * 模型拿不到 `menuMode`，退化成按 `default_mode` 猜，chat/task 双入口时偏向 `'1'`。
+   */
+  describe('工作模式菜单的三种写法（#331）', () => {
+    const model = { model_item_key: 'shared', name: 'Shared' }
+    const withEfforts = {
+      ...model, reasoning_effort_config: { option_list: [{ level: 7, name: '最高' }] },
+    }
+    /**
+     * ⚠️ 判据必须落在 **`itemId` 的取值来源**上：`modeId` 现在恒为 `'3'`，
+     * 无论菜单能否被识别都一样 ⇒ 只断言 `modeId` 是**恒真**的，
+     * 抓不到「菜单没认出来」（该变异实测全绿）。两个菜单给不同 `item_id`，
+     * 只有认出工作菜单才会选到 `10002`。
+     */
+    const chatRow = { ...withEfforts, item_id: 7 }
+    const taskRow = { ...withEfforts, item_id: 10002 }
+    const cases = [
+      ['mode_id', { mode_id: '3', show_reasoning_effort: true, model_list: { item_list: [taskRow] } }],
+      ['agent_mode', { agent_mode: 1, show_reasoning_effort: true, model_list: { item_list: [taskRow] } }],
+      ['default_conversation_mode', { default_conversation_mode: 'office', show_reasoning_effort: true, model_list: { item_list: [taskRow] } }],
+    ] as const
+
+    it.each(cases)('以 %s 标识的工作菜单同样产出 modeId=3、档位与工作菜单的 itemId', (_kind, menu) => {
+      const models = doubaoRemoteModels({
+        // 同一模型同时在对话菜单（item_id=7）与工作菜单：必须选工作菜单那一条
+        mode_list: {
+          item_list: [
+            { mode_id: '1', show_reasoning_effort: false, model_list: { item_list: [chatRow] } },
+            menu,
+          ],
+        },
+      })
+      expect(models).toHaveLength(1)
+      expect(models[0]).toMatchObject({
+        key: 'shared',
+        modeId: '3',
+        itemId: 10002,
+        reasoning: { efforts: [{ id: '7', name: '最高' }] },
+      })
+    })
+
+    /**
+     * ⚠️ 采纳 PR #332 的判据（2026-12-27）：工作菜单节点**自身也可能带 `item_list`**。
+     * 旧写法多加了 `item_list === undefined` 条件 ⇒ 这类菜单认不出来、退回对话模式。
+     * 判据只需「不是模型行」（模型行必带非空 `model_item_key`）。
+     */
+    it('★★ 工作菜单节点自身带 item_list 时仍要认出（PR #332 判据）', () => {
+      const models = doubaoRemoteModels({
+        mode_list: {
+          item_list: [
+            { mode_id: '1', model_list: { item_list: [{ ...withEfforts, item_id: 7 }] } },
+            {
+              agent_mode: 1,
+              show_reasoning_effort: true,
+              item_list: [{ ...withEfforts, item_id: 10003 }],
+            },
+          ],
+        },
+      })
+      expect(models).toHaveLength(1)
+      expect(models[0]).toMatchObject({ key: 'shared', modeId: '3', itemId: 10003 })
+    })
+
+    /**
+     * ⚠️ 同一 key 在不同菜单下的 `total_window_size` 可能不同（PR #332）。
+     * 窗口量必须取**选中的那套菜单**，不能被没被选中的对话菜单压过。
+     */
+    it('★★ 窗口量取自被选中的工作菜单行，而不是对话菜单行', () => {
+      const withWindow = (window: number, itemId: number) => ({
+        ...withEfforts,
+        item_id: itemId,
+        model_extra_params: { total_window_size: window },
+      })
+      const models = doubaoRemoteModels({
+        mode_list: {
+          item_list: [
+            { mode_id: '1', model_list: { item_list: [withWindow(131_072, 7)] } },
+            { mode_id: '3', model_list: { item_list: [withWindow(1_048_576, 10002)] } },
+          ],
+        },
+      })
+      expect(models[0]).toMatchObject({ key: 'shared', modeId: '3', itemId: 10002, contextWindow: 1_048_576 })
+    })
+
+    it('★ 只有对话菜单时也产出 modeId=3（路由与请求体同源）', () => {
+      const models = doubaoRemoteModels({
+        mode_list: { item_list: [{ mode_id: '1', model_list: { item_list: [{ ...model, item_id: 0 }] } }] },
+      })
+      expect(models[0]).toMatchObject({ key: 'shared', modeId: '3', itemId: 0 })
+      // 对话菜单没有档位声明 ⇒ 不得凭空造出 reasoning
+      expect(models[0]?.reasoning).toBeUndefined()
+    })
+
+    it('★ agent_mode 出现在模型行上时**不得**被误判成菜单（形状守卫）', () => {
+      const models = doubaoRemoteModels({
+        mode_list: { item_list: [{ model_list: { item_list: [{ ...model, agent_mode: 1, item_id: 10001 }] } }] },
+      })
+      // 没有可识别的菜单 ⇒ 走 default_mode 兜底，但输出仍是工作模式
+      expect(models[0]).toMatchObject({ key: 'shared', modeId: '3' })
+    })
+  })
+
+  describe('模型目录同时包含完整项和引用项', () => {
+    const key = 'person-qwen4-max'
+    const ref = { model_item_key: key, item_id: '10001' }
+    const item = {
+      model_item_key: key, item_id: 10001, default_mode: '3', name: 'Qwen 4 Max',
+      reasoning_effort_config: { option_list: [{ level: 3, name: '低' }, { level: 6, name: '极高' }] },
+    }
+    const mode = { mode_id: '3', show_reasoning_effort: true }
+
+    it.each([true, false])('保留完整项的档位，引用在前=%s', (first) => {
+      const refs = { default_model: ref, support_models: [ref] }
+      const list = { model_list: { item_list: [item] } }
+      const [model] = doubaoRemoteModels({ ...mode, ...(first ? { ...refs, ...list } : { ...list, ...refs }) })
+      expect(model?.reasoning?.efforts).toEqual([{ id: '3', name: '低' }, { id: '6', name: '极高' }])
+      const body = JSON.parse(buildDoubaoChatBody({
+        ...options, model: key, reasoningEffort: '6' as GenerateOptions['reasoningEffort'],
+      }, model!))
+      expect(body.option.need_deep_think).toBe(10001)
+      expect(body.option.model_config).toMatchObject({ model_item_key: key, reasoning_effort: '6' })
+    })
+
+    it('引用仍参与路由编号判定，只有引用时不生成档位', () => {
+      const [only] = doubaoRemoteModels({ ...mode, support_models: [ref] })
+      expect(only).toMatchObject({ key, modeId: '3', itemId: 10001 })
+      expect(only?.reasoning).toBeUndefined()
+      const [conflict] = doubaoRemoteModels({
+        ...mode, default_model: { ...ref, item_id: '10002' }, model_list: { item_list: [item] },
+      })
+      expect(conflict?.itemId).toBeUndefined()
+    })
+
+    it('完整项缺少档位、显式关闭或档位冲突时仍不公开档位', () => {
+      for (const other of [
+        { ...ref, name: 'Qwen 4 Max' },
+        { ...item, show_reasoning_effort: false },
+        { ...item, reasoning_effort_config: { option_list: [{ level: 5, name: '高' }] } },
+      ]) {
+        const [model] = doubaoRemoteModels({ ...mode, model_list: { item_list: [item, other] }, support_models: [ref] })
+        expect(model?.key).toBe(key)
+        expect(model?.reasoning).toBeUndefined()
+      }
+    })
+
+    it('同一模式的两个完整声明档位相同仍公开；缺档位/不同档位在两种顺序下都隐藏', () => {
+      // ⚠️ M19：如果 `sameEfforts` 的 JSON.stringify 比较被换成引用比较（===），
+      //    两个**内容相同但对象不同**的完整声明会被误判为冲突 ⇒ 档位被整组隐藏。
+      //    这里必须是两条独立的声明对象（各带自己的 reasoning_effort_config），
+      //    所以 `declarations` 至少 2 项（引用项已被滤掉，不参与比较）。
+      const twin = {
+        model_item_key: key, item_id: 10001, default_mode: '3', name: 'Qwen 4 Max 副本',
+        reasoning_effort_config: { option_list: [{ level: 3, name: '低' }, { level: 6, name: '极高' }] },
+      }
+      const [same] = doubaoRemoteModels({ ...mode, model_list: { item_list: [item, twin] }, support_models: [ref] })
+      expect(same?.reasoning?.efforts).toEqual([{ id: '3', name: '低' }, { id: '6', name: '极高' }])
+
+      // 完整项缺档位：有 name / default_mode 等字段 ⇒ 不是引用项，必须参与一致性比较。
+      const missing = { model_item_key: key, item_id: 10001, default_mode: '3', name: 'Qwen 4 Max（缺档位）' }
+      // 完整项档位不同：与 item 冲突 ⇒ 整组隐藏（两种先后顺序都验）。
+      const conflict = {
+        ...twin,
+        reasoning_effort_config: { option_list: [{ level: 5, name: '高' }] },
+      }
+      for (const other of [missing, conflict]) {
+        for (const list of [[item, other], [other, item]]) {
+          const [model] = doubaoRemoteModels({ ...mode, model_list: { item_list: list }, support_models: [ref] })
+          expect(model?.key).toBe(key)
+          expect(model?.reasoning).toBeUndefined()
+        }
+      }
+    })
   })
 
   it('parses tag list (string + {text} shapes)', () => {
@@ -163,11 +372,22 @@ describe('doubao stream frame parsing', () => {
 })
 
 describe('doubao chat body', () => {
-  it('routes chat models to agent_mode 2 / mode_id 1', () => {
+  /**
+   * ⚠️ 2026-12-27（GitHub #331）：路由参数**统一为工作模式**，
+   * 旧契约「chat 模型走 `agent_mode=2` / `mode_id='1'`」已被推翻。
+   * 这里锁的是新契约：连「只在对话菜单里存在」的 `'0'` 也走工作模式三件套，
+   * 但 `model_item_key` 与 `need_deep_think` 仍是它自己的 `0`。
+   */
+  it('routes every model (including chat-only "0") to agent_mode 1 / mode_id 3', () => {
     const body = JSON.parse(buildDoubaoChatBody({ provider: 'doubao', messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }], model: '0' }, DOUBAO_FALLBACK_MODELS[0]!))
-    expect(body.option.agent_mode).toBe(2)
-    expect(body.option.conversation_init_ext.mode_id).toBe('1')
+    expect(body.option.agent_mode).toBe(1)
+    expect(body.option.conversation_mode).toBe(2)
+    expect(body.ext.agent_mode).toBe('1')
+    expect(body.option.conversation_init_ext.mode_id).toBe('3')
+    expect(body.option.aggregate_params.mode_id).toBe('3')
+    expect(body.option.aggregate_params.conversation_mode).toBe('2')
     expect(body.option.conversation_init_ext.model_item_key).toBe('0')
+    expect(body.option.need_deep_think, 'item_id 仍取该模型自己的真实值').toBe(0)
   })
 
   it('routes task models to agent_mode 1 / mode_id 3', () => {
@@ -187,12 +407,320 @@ describe('doubao chat body', () => {
     expect(body.option.conversation_init_ext.reasoning_effort).toBe('6')
   })
 
-  it('keeps the existing deep-think-off request when no effort is selected', () => {
-    const model = DOUBAO_FALLBACK_MODELS.find((m) => m.key === 'person-deepseek-v4-1-flash-261017')!
-    const body = JSON.parse(buildDoubaoChatBody({ ...options }, model))
+  it.each([
+    ['0', 0], ['3', 3], ['5', 5], ['9', 9], ['seed-lite-7b', 10001],
+    ['person-qwen4-max', 10001], ['person-glm-5-3-flash-261111', 10001],
+    ['person-deepseek-v4-1-flash-261017', 10001],
+  ] as const)('未选思考档位时，离线目录仍按 %s 路由', (key, itemId) => {
+    const model = DOUBAO_FALLBACK_MODELS.find((m) => m.key === key)!
+    const body = JSON.parse(buildDoubaoChatBody({ ...options, model: key }, model))
+    expect(body.option.need_deep_think).toBe(itemId)
+    expect(body.ext.use_deep_think).toBe(String(itemId))
+    expect(body.option.conversation_init_ext.reasoning_effort).toBe('4')
+    expect(body.option.model_config.model_item_key).toBe(key)
+  })
+
+  it('只从所选模式读取 item_id，其它模式不参与', () => {
+    const key = 'person-new'
+    const item = { model_item_key: key, default_mode: 3 }
+    const models = doubaoRemoteModels([
+      { mode_id: '1', items: [{ ...item, item_id: 3 }, { model_item_key: '0', item_id: 0 }] },
+      { mode_id: '3', items: [{ ...item, item_id: '10002' }] },
+    ])
+    expect(models[1]?.itemId).toBe(0)
+    const body = JSON.parse(buildDoubaoChatBody({ ...options, model: key }, models[0]!))
+    expect(body.option.need_deep_think).toBe(10002)
+    expect(body.ext.use_deep_think).toBe('10002')
+  })
+
+  it.each([
+    ['10002', 10002],
+    [10002, 10002],
+  ])('所选模式仅一行 item_id=%s 时取到该项（只接受 number 的变异会红）', (itemId, expected) => {
+    const key = 'person-only-row'
+    const [model] = singleRowTaskCatalog(key, itemId)
+    expect(model?.itemId).toBe(expected)
+    const body = JSON.parse(buildDoubaoChatBody({ ...options, model: key }, model!))
+    expect(body.option.need_deep_think).toBe(expected)
+    expect(body.ext.use_deep_think).toBe(String(expected))
+  })
+
+  it('同一模式下的编号冲突时按工作任务编号兜底', () => {
+    const key = 'person-qwen4-max'
+    const [model] = doubaoRemoteModels([5, 9].map(item_id => ({ model_item_key: key, item_id, default_mode: 3 })))
+    expect(model?.itemId).toBeUndefined()
+    const body = JSON.parse(buildDoubaoChatBody({ ...options, model: key }, model!))
+    expect(body.option.need_deep_think).toBe(10001)
+    expect(body.ext.use_deep_think).toBe('10001')
+  })
+
+  it.each(['abc', '1.2', -1, 9007199254740992])(
+    '单个无效 item_id=%s 时 itemId 为 undefined 且按工作任务编号兜底',
+    (itemId) => {
+      const key = 'person-qwen4-max'
+      const [model] = singleRowTaskCatalog(key, itemId)
+      expect(model?.itemId).toBeUndefined()
+      const body = JSON.parse(buildDoubaoChatBody({ ...options, model: key }, model!))
+      expect(body.option.need_deep_think).toBe(10001)
+      expect(body.ext.use_deep_think).toBe('10001')
+    },
+  )
+
+  it('itemId=0 被保留并驱动工作任务路由，不退回应走的 10001 兜底', () => {
+    const key = 'person-zero-route'
+    const [model] = singleRowTaskCatalog(key, 0)
+    expect(model?.itemId).toBe(0)
+    expect(model?.modeId).toBe('3')
+    const body = JSON.parse(buildDoubaoChatBody({ ...options, model: key }, model!))
+    expect(body.option.agent_mode).toBe(1)
+    expect(body.option.conversation_init_ext.mode_id).toBe('3')
     expect(body.option.need_deep_think).toBe(0)
     expect(body.ext.use_deep_think).toBe('0')
-    expect(body.option.conversation_init_ext.reasoning_effort).toBe('4')
+  })
+
+  it('显式思考档位与工作模式路由并存（路由不再看模式号）', () => {
+    const key = 'chat-with-efforts'
+    const model = {
+      key,
+      name: 'Synthetic chat model',
+      modeId: '1',
+      tags: [],
+      reasoning: { efforts: [{ id: '4', name: '中' }, { id: '7', name: '最高' }] },
+    }
+    const selected: GenerateOptions = {
+      ...options,
+      model: key,
+      reasoningEffort: '7' as GenerateOptions['reasoningEffort'],
+    }
+    const body = JSON.parse(buildDoubaoChatBody(selected, model))
+    expect(body.option.agent_mode).toBe(1)
+    expect(body.option.conversation_init_ext.mode_id).toBe('3')
+    /**
+     * ⚠️ 2026-12-27（GitHub #331）：旧特例「对话路由 + 显式档位 ⇒ itemId=3」已随
+     * 模式统一**不存在**；工作模式下一律 `10001`（`0/3/5/9` 取自身）。
+     */
+    expect(body.option.need_deep_think).toBe(10001)
+    expect(body.ext.use_deep_think).toBe('10001')
+    expect(body.option.conversation_init_ext.reasoning_effort).toBe('7')
+    expect(body.option.model_config.reasoning_effort).toBe('7')
+    expect(body.option.aggregate_params.reasoning_effort).toBe('7')
+  })
+
+  it('itemId 驱动路由，显式思考档位独立校验并写入三处', () => {
+    // 语义锁定：itemId 决定路由、档位单独校验。若作者真机确认「带档位时 itemId
+    // 会破坏档位」，再改实现；当前行为不改，只留回归。
+    const key = 'person-combo-effort'
+    const [model] = singleRowTaskCatalog(key, 10002, {
+      reasoning_effort_config: { option_list: [{ level: 7, name: '最高' }] },
+    })
+    expect(model?.itemId).toBe(10002)
+    expect(model?.reasoning?.efforts).toEqual([{ id: '7', name: '最高' }])
+    const selected: GenerateOptions = {
+      ...options,
+      model: key,
+      reasoningEffort: '7' as GenerateOptions['reasoningEffort'],
+    }
+    const body = JSON.parse(buildDoubaoChatBody(selected, model!))
+    expect(body.option.need_deep_think).toBe(10002)
+    expect(body.ext.use_deep_think).toBe('10002')
+    expect(body.option.conversation_init_ext.reasoning_effort).toBe('7')
+    expect(body.option.model_config.reasoning_effort).toBe('7')
+    expect(body.option.aggregate_params.reasoning_effort).toBe('7')
+  })
+
+  it('明确指定第三方模型时拒绝默认模型回复，不根据 ACK 的回显误判成功', async () => {
+    const raw = [
+      'event: SSE_ACK', 'data: {"ack_client_meta":{"conversation_info":{"extra":{"model_item_key":"person-qwen4-max"}}}}', '',
+      'event: CHUNK_DELTA', 'data: {"text":"错误模型的回答"}', '',
+      'event: STREAM_CHUNK', 'data: {"patch_op":[{"patch_value":{"ext":{"model_choice":"default"}}}]}', '',
+    ].join('\n')
+    const chunks: StreamChunk[] = []
+    await expect(async () => {
+      for await (const c of adapterWithResponse(raw).stream({ ...options, model: 'person-qwen4-max' })) chunks.push(c)
+    }).rejects.toMatchObject({ code: 'INVALID_RESPONSE' })
+    expect(chunks).toHaveLength(0)
+    for await (const c of adapterWithResponse(raw).stream({ ...options, model: '9' })) chunks.push(c)
+    expect(chunks.length).toBeGreaterThan(0)
+    const selected = raw.replace('"model_choice":"default"', '"model_choice":"qwen4-max"')
+    const answer: StreamChunk[] = []
+    for await (const c of adapterWithResponse(selected).stream({ ...options, model: 'person-qwen4-max' })) answer.push(c)
+    expect(answer.some(c => c.type === 'text-delta')).toBe(true)
+  })
+
+  it('person-* 回复 model_choice=default 时抛 INVALID_RESPONSE 并清掉已写入的会话缓存', async () => {
+    const sessionId = 'clear-cache'
+    const accountId = 'clear-test'
+    const conversationKey = doubaoConversationKeyOf(accountId, sessionId)
+    const chatBodies: Array<Record<string, any>> = []
+    let chatCalls = 0
+    const ack = (id: string): string =>
+      'event: SSE_ACK\ndata: ' + JSON.stringify({ ack_client_meta: { conversation_id: id } }) + '\n\n'
+    const answer = 'event: CHUNK_DELTA\ndata: {"text":"ok"}\n\n'
+    const defaultChoice = 'event: STREAM_CHUNK\ndata: ' + JSON.stringify({
+      patch_op: [{ patch_value: { ext: { model_choice: 'default' } } }],
+    }) + '\n\n'
+    const adapter = new DoubaoAdapter({
+      credentialRef: credentialRef('DOUBAO_TEST'),
+      slots: async () => [{ accountId, credential: { cookie: 'sessionid=test' } }],
+      fetchImpl: async (url, init) => {
+        if (String(url).includes(DOUBAO_BRIEF_LIST_PATH)) return Response.json({ code: 0, data: {} })
+        chatBodies.push(JSON.parse(String(init?.body)))
+        chatCalls += 1
+        if (chatCalls === 1) return new Response(ack('conv-round-1') + answer)
+        if (chatCalls === 2) return new Response(ack('conv-round-2') + 'event: CHUNK_DELTA\ndata: {"text":"错误模型"}\n\n' + defaultChoice)
+        return new Response(ack('conv-round-3') + answer)
+      },
+    })
+    const firstMessages = [...options.messages]
+    const nextMessages = [
+      ...firstMessages,
+      { role: 'assistant', content: [{ type: 'text', text: '上一轮回答' }] },
+      { role: 'user', content: [{ type: 'text', text: '第二轮' }] },
+    ]
+    // 第一轮：ACK 带 conversation_id ⇒ 缓存真正写入。
+    for await (const chunk of adapter.stream({
+      ...options,
+      model: 'person-qwen4-max',
+      sessionId,
+      messages: firstMessages,
+    })) void chunk
+    expect(getDoubaoConversation(conversationKey)?.conversationId).toBe('conv-round-1')
+
+    // 第二轮：命中缓存（请求确实带了上轮 conversation_id），随后被 default 拦截。
+    const leaked: StreamChunk[] = []
+    await expect(async () => {
+      for await (const chunk of adapter.stream({
+        ...options,
+        model: 'person-qwen4-max',
+        sessionId,
+        messages: nextMessages,
+      })) leaked.push(chunk)
+    }).rejects.toMatchObject({ code: 'INVALID_RESPONSE' })
+    expect(leaked).toHaveLength(0)
+    expect(chatBodies[1]!.client_meta.conversation_id).toBe('conv-round-1')
+    expect(chatBodies[1]!.option.need_create_conversation).toBe(false)
+    expect(getDoubaoConversation(conversationKey)).toBeUndefined()
+
+    // 第三轮：因为本地缓存已被清除，必须以空 conversation_id 重建并重新写回。
+    for await (const chunk of adapter.stream({
+      ...options,
+      model: 'person-qwen4-max',
+      sessionId,
+      messages: nextMessages,
+    })) void chunk
+    expect(chatBodies[2]!.client_meta.conversation_id).toBe('')
+    expect(chatBodies[2]!.option.need_create_conversation).toBe(true)
+    expect(getDoubaoConversation(conversationKey)?.conversationId).toBe('conv-round-3')
+  })
+
+  it('同一会话切换模型时重建会话，全量重发 system/历史/工具契约/旧图；同 key 轮只发增量', async () => {
+    const creates: boolean[] = []
+    const chatBodies: Array<Record<string, any>> = []
+    const uploadCalls: string[][] = []
+    let chatCalls = 0
+    const tool = {
+      name: 'read',
+      description: 'Read a UTF-8 text file',
+      parameters: {
+        type: 'object',
+        properties: { file_path: { type: 'string' } },
+        required: ['file_path'],
+      },
+    }
+    const adapter = new DoubaoAdapter({
+      credentialRef: credentialRef('DOUBAO_TEST'),
+      slots: async () => [{ accountId: 'switch-test', credential: { cookie: 'sessionid=test' } }],
+      fetchImpl: async (url, init) => {
+        if (String(url).includes(DOUBAO_BRIEF_LIST_PATH)) return Response.json({ code: 0, data: {} })
+        chatCalls += 1
+        const body = JSON.parse(String(init?.body))
+        chatBodies.push(body)
+        creates.push(body.option.need_create_conversation)
+        return new Response(
+          'event: SSE_ACK\ndata: {"ack_client_meta":{"conversation_id":"conv-switch-' + chatCalls + '"}}\n\n'
+          + 'event: CHUNK_DELTA\ndata: {"text":"ok"}\n\n',
+        )
+      },
+      readImageRequest: async () => ({ data: new Uint8Array([1, 2, 3, 4]), mediaType: 'image/png' }),
+      uploadImages: async (_credential, images) => {
+        uploadCalls.push(images.map((image) => image.sourceId))
+        return images.map((image) => ({
+          sourceId: image.sourceId,
+          uri: 'tos-test/' + image.sourceId + '.png',
+          name: image.name,
+          format: image.format,
+        }))
+      },
+    })
+    const first = {
+      role: 'user',
+      content: [
+        { type: 'text', text: '第一问（旧历史）' },
+        { type: 'image', attachment: { attachmentId: 'old-image', mediaType: 'image/png', width: 640, height: 480 } },
+      ],
+    }
+    const firstAnswer = { role: 'assistant', content: [{ type: 'text', text: '回答一' }] }
+    const second = { role: 'user', content: [{ type: 'text', text: '第二问（增量）' }] }
+    const secondAnswer = { role: 'assistant', content: [{ type: 'text', text: '回答二' }] }
+    const third = { role: 'user', content: [{ type: 'text', text: '第三问（重建轮）' }] }
+    const system = '系统提示-重建时必发'
+    const base = {
+      ...options,
+      model: 'person-qwen4-max',
+      system,
+      tools: [tool],
+      sessionId: 'switch',
+    }
+    const drain = async (input: Record<string, unknown>): Promise<void> => {
+      for await (const chunk of adapter.stream(input as never)) void chunk
+    }
+    await drain({ ...base, messages: [first] })
+    await drain({ ...base, messages: [first, firstAnswer, second] })
+    await drain({ ...base, model: 'person-glm-5-3-261111', messages: [first, firstAnswer, second, secondAnswer, third] })
+
+    expect(creates).toEqual([true, false, true])
+    expect(uploadCalls).toEqual([['old-image'], ['old-image']])
+
+    const promptOf = (index: number): string =>
+      chatBodies[index]!.messages[0].content_block[0].content.text_block.text as string
+    const blockTypesOf = (index: number): number[] =>
+      chatBodies[index]!.messages[0].content_block.map((block: { block_type: number }) => block.block_type)
+    const imageUriOf = (index: number): string =>
+      chatBodies[index]!.messages[0].content_block
+        .flatMap((block: { content?: { attachment_block?: { attachments?: Array<{ image: { uri: string } }> } } }) =>
+          block.content?.attachment_block?.attachments?.map((attachment) => attachment.image.uri) ?? [])[0] as string
+
+    // 首轮：新建会话，全量。
+    expect(chatBodies[0]!.client_meta.conversation_id).toBe('')
+    expect(promptOf(0)).toContain(system)
+    expect(promptOf(0)).toContain('第一问（旧历史）')
+
+    // 第二轮（同 key）：只发增量，不重发 system / 旧历史 / 工具契约 / 旧图。
+    expect(chatBodies[1]!.client_meta.conversation_id).toBe('conv-switch-1')
+    expect(promptOf(1)).not.toContain(system)
+    expect(promptOf(1)).not.toContain('第一问（旧历史）')
+    expect(promptOf(1)).not.toContain(tool.description)
+    expect(promptOf(1)).not.toContain('doubao-tool')
+    expect(promptOf(1)).toContain('回答一')
+    expect(promptOf(1)).toContain('第二问（增量）')
+    expect(blockTypesOf(1)).toEqual([10000])
+
+    // 第三轮（切模型）：缓存不带 modelKey 判据时这里会错误复用 conv-switch-1。
+    expect(chatBodies[2]!.client_meta.conversation_id).toBe('')
+    expect(chatBodies[2]!.option.need_create_conversation).toBe(true)
+    const rebuiltPrompt = promptOf(2)
+    expect(rebuiltPrompt).toContain(system)
+    expect(rebuiltPrompt).toContain('第一问（旧历史）')
+    expect(rebuiltPrompt).toContain('回答一')
+    expect(rebuiltPrompt).toContain('第二问（增量）')
+    expect(rebuiltPrompt).toContain('回答二')
+    expect(rebuiltPrompt).toContain('第三问（重建轮）')
+    expect(rebuiltPrompt).toContain('read')
+    expect(rebuiltPrompt).toContain(tool.description)
+    expect(rebuiltPrompt).toContain(JSON.stringify(tool.parameters))
+    expect(rebuiltPrompt).toContain('- read — ' + tool.description + ' — 参数: ' + JSON.stringify(tool.parameters))
+    expect(blockTypesOf(2)).toEqual([10000, 10052])
+    expect(imageUriOf(2)).toBe('tos-test/old-image.png')
   })
 
   it('rejects an effort not advertised for the selected model', () => {
@@ -252,17 +780,18 @@ describe('doubao reasoning catalog and stream blocks', () => {
     '',
   ].join('\n')).join('\n')
 
-  it('loads model-advertised efforts from a mocked menu response and notifies DSH once', async () => {
+  it('从包含引用的菜单加载模型档位并只通知一次 DSH', async () => {
     let fetchCount = 0
     let loadedCount = 0
+    const ref = { model_item_key: flash, item_id: '10001' }
     const model = {
-      model_item_key: flash, name: 'Flash', default_mode: 3,
+      model_item_key: flash, item_id: 10001, name: 'Flash', default_mode: 3,
       reasoning_effort_config: { option_list: [{ level: 3, name: '低' }, { level: 7, name: '最高' }] },
     }
     const envelope = {
       code: 0,
       data: { entry_list: [{ active_switch_conf: { menu_conf_v2: { mode_list: { item_list: [
-        { mode_id: '3', show_reasoning_effort: true, model_list: { item_list: [model] } },
+        { mode_id: '3', show_reasoning_effort: true, default_model: ref, model_list: { item_list: [model] }, support_models: [ref] },
       ] } } } }] },
     }
     const adapter = new DoubaoAdapter({

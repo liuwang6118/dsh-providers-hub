@@ -95,6 +95,7 @@ function makeAdapter(options: {
   })
   const refresh = vi.fn(async () => {})
   const adapter = new TraeAdapter({
+    chatTransport: 'legacy',
     credentialRef: 'TRAE_ACCESS_TOKEN' as never,
     resolveCredential: async () => credential,
     refresh,
@@ -269,6 +270,7 @@ describe('TRAE 适配器 · listModels', () => {
         throw new Error('本用例不应发起任何请求')
       })
       const adapter = new TraeAdapter({
+    chatTransport: 'legacy',
         credentialRef: 'TRAE_ACCESS_TOKEN' as never,
         resolveCredential: async () => makeCredential(),
         refresh: vi.fn(async () => {}),
@@ -966,9 +968,10 @@ describe('TRAE 适配器 · SOLO SSE 到 OpenAI chunk 转换', () => {
       ))],
     })
     const chunks = await collect(adapter, BASIC_OPTIONS)
-    const usage = chunks.find((c) => c.type === 'usage') as { usage: { inputTokens: number; outputTokens: number; reasoningTokens?: number } } | undefined
+    const usage = chunks.find((c) => c.type === 'usage') as { usage: { inputTokens: number; outputTokens: number; totalTokens?: number; reasoningTokens?: number } } | undefined
     expect(usage?.usage.inputTokens).toBe(21)
     expect(usage?.usage.outputTokens).toBe(142)
+    expect(usage?.usage.totalTokens).toBe(163)
     expect(usage?.usage.reasoningTokens).toBe(135)
   })
 
@@ -993,12 +996,13 @@ describe('TRAE 适配器 · SOLO SSE 到 OpenAI chunk 转换', () => {
     })
     const chunks = await collect(adapter, BASIC_OPTIONS)
     const usage = chunks.find((c) => c.type === 'usage') as {
-      usage: { inputTokens: number; outputTokens: number; cacheReadTokens?: number; reasoningTokens?: number }
+      usage: { inputTokens: number; outputTokens: number; totalTokens?: number; cacheReadTokens?: number; reasoningTokens?: number }
     } | undefined
     expect(usage?.usage.cacheReadTokens).toBe(5120)
     // 5144 是**含缓存**的总输入，未命中量必须是减完的 24。
     expect(usage?.usage.inputTokens).toBe(24)
     expect(usage?.usage.outputTokens).toBe(32)
+    expect(usage?.usage.totalTokens).toBe(5176)
     expect(usage?.usage.reasoningTokens).toBe(30)
   })
 
@@ -1014,6 +1018,39 @@ describe('TRAE 适配器 · SOLO SSE 到 OpenAI chunk 转换', () => {
     const usage = chunks.find((c) => c.type === 'usage') as { usage: Record<string, unknown> } | undefined
     expect(usage?.usage).toHaveProperty('cacheReadTokens', 0)
     expect(usage?.usage.inputTokens).toBe(4894)
+  })
+
+  it('cache_creation_input_tokens=0 时不输出 cacheWriteTokens；read+write>prompt 时 total 用钳位后 input', async () => {
+    const zeroWrite = makeAdapter({
+      responses: [sseResponse(soloSse(
+        ['output', { response: 'x' }],
+        ['token_usage', {
+          prompt_tokens: 1000, completion_tokens: 10,
+          cache_read_input_tokens: 200, cache_creation_input_tokens: 0,
+        }],
+        ['done', { finish_reason: 'stop' }],
+      ))],
+    })
+    const zeroUsage = (await collect(zeroWrite.adapter, BASIC_OPTIONS))
+      .find((c) => c.type === 'usage') as { usage: Record<string, unknown> } | undefined
+    expect(zeroUsage?.usage).not.toHaveProperty('cacheWriteTokens')
+    expect(zeroUsage?.usage.inputTokens).toBe(800)
+    expect(zeroUsage?.usage.totalTokens).toBe(1010)
+
+    const clamped = makeAdapter({
+      responses: [sseResponse(soloSse(
+        ['output', { response: 'x' }],
+        ['token_usage', {
+          prompt_tokens: 100, completion_tokens: 10,
+          cache_read_input_tokens: 80, cache_creation_input_tokens: 50,
+        }],
+        ['done', { finish_reason: 'stop' }],
+      ))],
+    })
+    const clampedUsage = (await collect(clamped.adapter, BASIC_OPTIONS))
+      .find((c) => c.type === 'usage') as { usage: Record<string, unknown> } | undefined
+    expect(clampedUsage?.usage.inputTokens).toBe(0)
+    expect(clampedUsage?.usage.totalTokens).toBe(140)
   })
 
   it('tool_calls 产出 tool-call-delta 与 block-end(tool-call)', async () => {

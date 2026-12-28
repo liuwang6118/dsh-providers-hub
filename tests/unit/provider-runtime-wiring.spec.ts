@@ -94,6 +94,8 @@ const AUTH_SERVICE_OF: ReadonlyArray<readonly [string, string]> = [
   //    它必须是**独立实例的服务名** —— 若误写成 `autoclawAuth`，按 id 查表会把
   //    国际账号分派到国内实例（续期打错基址）。
   ['autoclawintl', 'autoclawintlAuth'],
+  ['qwenwork', 'qwenworkAuth'],
+  ['qwenworkintl', 'qwenworkintlAuth'],
   // ⚠️ **本 fork 独有**（modelscope，2026-10-16）。服务名由 `${product.id}Auth`
   //    派生 ⇒ `modelscopeAuth`。同款坑：本表由**真跑 apply() 的探针**验证过，
   //    不凭注释推断。
@@ -482,7 +484,7 @@ describe('★ index.ts 的能力注册表接线（行为断言，替代源码文
     // 2026-11-19: agnescode + agnescodeintl 接入后 28 -> 30（两站各一个 id）。
     // today + todayintl 接入后 30 -> 32（两站各一个 id）。
     // 2026-12-12: deveco 接入后 33 -> 34（它有真实续期端点，占一个 auth 键）。
-    expect(shouldRegister, 'channel 集合变了，请复核 opencode 豁免是否仍成立').toHaveLength(34)
+    expect(shouldRegister, 'channel 集合变了，请复核 opencode 豁免是否仍成立').toHaveLength(36)
     expect(
       registeredRuntimeIds().sort(),
       'registry 里有账号的 provider 必须都注册进能力注册表（左侧多出 = 清单里多了僵尸项，' +
@@ -540,6 +542,7 @@ describe('★ index.ts 的 probe 域接线（Task 8 复审补齐：此前零守�
     //    —— 见 `modelscope-adapter.ts` 的 `modelscopeRetryAfterMs`（429 指数退避 /
     //    额度耗尽对齐 UTC+8 零点），与 registry 里**省略 `rateLimit`（= true）** 自洽。
     ['modelscope-adapter.ts', ['modelscope']],
+    ['qwenwork-adapter.ts', ['qwenwork', 'qwenworkintl']],
     // ⚠️ **本 fork 独有**（qiniu，2026-10-29）：它会写 `modelRateLimits`
     //    （`qiniu-adapter.ts` 的 `qiniuRetryAfterMs`：429 指数退避 / 额度类对齐
     //    UTC+8 次日零点）⇒ 与 registry 里**省略 `rateLimit`（= true）**自洽。
@@ -622,12 +625,12 @@ describe('★ index.ts 的 probe 域接线（Task 8 复审补齐：此前零守�
     // `rateLimit: false`，与 officeace / astudio 同形。留空是**被验证的声明**
     // （下面那条「登记为不写标记的确实没有写点」会真跑源码确认）。
     ['doubao-adapter.ts', []],
-    // ⚠️ DevEco Code（2026-12-12）**不写** `modelRateLimits`：本家的限流是
-    //    「新建上游会话」闸门（≈5 次/分钟），由会话池（`DEVECO.sessionTtlMs` /
-    //    `newSessionMinGapMs`）与错误上的 `providerRetryAfterMs` 处理，**不落
-    //    池标记** ⇒ registry 里 `rateLimit: false`、不在 `probeById` 里。
-    //    留空是**被验证的声明**（下面那条「登记为不写标记的确实没有写点」会真跑）。
-    ['deveco-adapter.ts', []],
+    // ⚠️ DevEco Code（2026-12-24，GitHub #295）**会写** `modelRateLimits`：
+    //    `QuotaExhausted`（账号 free quota 用尽）写「账号×模型」标记并换号
+    //    ⇒ registry 里 `rateLimit` 省略（= true）、必须同时进 `probeById`
+    //    与 `WRITES_RATE_LIMIT_PROVIDERS`（否则标记写进去却永远清不掉）。
+    //    ⚠️ `UserSessionLimitExceeded`（新会话闸）仍然不写标记、不换号。
+    ['deveco-adapter.ts', ['deveco']],
   ]
 
   /**

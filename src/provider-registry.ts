@@ -278,8 +278,8 @@ export const PROVIDER_REGISTRY: readonly ProviderDescriptor[] = Object.freeze([
   },
   {
     id: 'qoder',
-    label: 'Qoder',
-    displayName: 'Qoder',
+    label: 'Qoder (国际版)',
+    displayName: 'Qoder (国际版)',
     logoClass: 'qoder',
     credits: { balance: true, dailyCheckin: true },
     creditPackages: true,
@@ -343,8 +343,8 @@ export const PROVIDER_REGISTRY: readonly ProviderDescriptor[] = Object.freeze([
   },
   {
     id: 'qodercn',
-    label: 'Qoder (中国版)',
-    displayName: 'Qoder (中国版)',
+    label: 'Qoder',
+    displayName: 'Qoder',
     logoClass: 'qodercn',
     credits: { balance: true, dailyCheckin: true },
     creditPackages: true,
@@ -427,11 +427,11 @@ export const PROVIDER_REGISTRY: readonly ProviderDescriptor[] = Object.freeze([
   },
   {
     id: 'minimax',
-    // ⚠️ 2026-10-15 加国际版（`minimaxintl`）后必须带括注，否则左栏会出现
-    //    「MiniMax Code」+「MiniMax Code (国际版)」两条，用户看不出前者是国内站
-    //    （与 `Qoder (中国版)` / `WorkBuddy (国际版)` 的既有命名风格一致）。
-    label: 'MiniMax Code (中国版)',
-    displayName: 'MiniMax Code (中国版)',
+    // ⚠️ 2026-10-15 加国际版（`minimaxintl`）后曾带括注区分两站；2026-12 命名规范
+    //    统一后国内站不再带「(中国版)」后缀（与 `Qoder` / `WorkBuddy (国际版)`
+    //    的既有命名风格一致）。
+    label: 'MiniMax Code',
+    displayName: 'MiniMax Code',
     logoClass: 'minimax',
     credits: { balance: true, dailyCheckin: true },
     /**
@@ -502,8 +502,8 @@ export const PROVIDER_REGISTRY: readonly ProviderDescriptor[] = Object.freeze([
     //    `fetchMinimaxCreditBalanceDetailed`，后端解析补齐后两边都该亮分档与锁定。
     //    ⚠️ 国际站另有**地理分流**风险：`agent.minimax.io` 会 307 到中国站，
     //    而中国站不认国际站 token ⇒ 余额查询恒失败。故折算原语 `minimaxExpiry`
-    //    必须透传 `xff`（见 `aggregate-expiry.ts` 该函数的注释与
-    //    `src/index.ts` 的 `minimaxXff: () => pool.minimaxXff()`）——
+    //    必须走该账号的出口代理（见 `aggregate-expiry.ts` 该函数的注释与
+    //    `src/index.ts` 的 `minimaxIntlFetchFor`）——
     //    漏传的后果正是「面板能刷新、聚合候选却恒折算失败」。
     usesExpiryWindow: true,
     permanentLock: true,
@@ -1083,8 +1083,8 @@ export const PROVIDER_REGISTRY: readonly ProviderDescriptor[] = Object.freeze([
      *    积分 / 探测三条链路都按 provider id 取实例（与 minimaxintl 同型）。
      */
     id: 'monkeycodeintl',
-    label: 'MonkeyCode 国际站',
-    displayName: 'MonkeyCode 国际站',
+    label: 'MonkeyCode (国际版)',
+    displayName: 'MonkeyCode (国际版)',
     logoClass: 'monkeycode',
     credits: { balance: true, dailyCheckin: true },
     channel: true,
@@ -1268,8 +1268,8 @@ export const PROVIDER_REGISTRY: readonly ProviderDescriptor[] = Object.freeze([
   },
   {
     id: 'today',
-    label: 'Today (国内版)',
-    displayName: 'Today (国内版)',
+    label: 'Today',
+    displayName: 'Today',
     logoClass: 'today',
     credits: { balance: true, dailyCheckin: false },
     creditPackages: true,
@@ -1312,7 +1312,8 @@ export const PROVIDER_REGISTRY: readonly ProviderDescriptor[] = Object.freeze([
      * - `permanentLock` / `usesExpiryWindow` 省略：上游只给聚合标量、
      *   没有逐包到期时间，两档都以「包带到期时间」为前提。
      *
-     * ⚠️ **声明序必须在 marvis 之前**：`provider-registry.spec.ts` 锁了
+     * ⚠️ **声明序必须在 marvis 之前**（登记位置约定；左栏自 PR #276 起按显示名
+     *    排序、不再消费声明序）：`provider-registry.spec.ts` 锁了
      *    「marvis / magicrew / magicrewintl 紧邻 aggregate 之前」的声明序。
      */
     id: 'qurwork',
@@ -1341,11 +1342,14 @@ export const PROVIDER_REGISTRY: readonly ProviderDescriptor[] = Object.freeze([
      *   保守解析，异常/未知结构必须回可读失败，不能伪造成 0。依据登记在
      *   `docs/agent-notes/providers-deveco.md` §7。
      * - `dailyCheckin: false` —— 未发现第一方签到能力，不推测签到端点。
-     * - `rateLimit: false` —— 依据：`src/deveco-adapter.ts` **不写** `modelRateLimits`
-     *   （429 不落池标记）。本家的限流是「新建上游会话」闸门，已由会话池
-     *   （`DEVECO.sessionTtlMs` / `newSessionMinGapMs`）与错误上的
-     *   `providerRetryAfterMs` 处理 ⇒ 客户端「重测 / 重置」两个按钮点下去是
-     *   **零请求、零清除**，故显式关入口（与 astudio / magicrew 同型同因）。
+     * - `rateLimit` **省略（= true）** —— GitHub #295（2026-12-24）起
+     *   `src/deveco-adapter.ts` **确实会写** `modelRateLimits`：`QuotaExhausted`
+     *   （账号 free quota 用尽，HTTP 403 + `type:"QuotaExhausted"`）写「账号×模型」
+     *   标记（重置时刻按 UTC+8 解析）并换号 ⇒ 必须保留客户端「重测 / 重置」入口
+     *   让用户能清掉标记。与 `probeById.deveco` / `WRITES_RATE_LIMIT_PROVIDERS`
+     *   **三处同改**（漏一处 ⇒ 标记写进去却永远清不掉）。
+     *   ⚠️ `UserSessionLimitExceeded`（新建上游会话闸）仍然**不写**标记、**不换号**
+     *   （由会话池 + `providerRetryAfterMs = 60s` 处理）—— 两型同码不同动作。
      * - `accountTest` 省略：探活要真发一次推理（消耗额度），且本家有独立限流闸门。
      * - `creditPackages` / `permanentLock` / `usesExpiryWindow` 省略：配额窗口虽有
      *   窗口级重置时刻（`nextResetTime`，映射为包的 cycleEndTime），但**没有逐包
@@ -1354,7 +1358,7 @@ export const PROVIDER_REGISTRY: readonly ProviderDescriptor[] = Object.freeze([
      *   只有当年那份硬清单里的家才登记；`provider-registry.spec.ts` 对这份清单
      *   有硬断言（恰好 20 个 id），多写一个就红。新渠道一律不登记（qurwork 同款）。
      *
-     * ⚠️ **声明序必须在 marvis 之前**：`provider-registry.spec.ts` 锁了
+     * ⚠️ **声明序必须在 marvis 之前**（同上，登记位置约定）：`provider-registry.spec.ts` 锁了
      *    「marvis 紧邻 magicrew 之前、magicrew 紧邻 magicrewintl 之前、
      *    magicrewintl 紧邻 aggregate 之前」的声明序；新条目一律插在
      *    最后一个「紧邻 aggregate」的条目之前（此处即 qurwork 与 marvis 之间）。
@@ -1364,22 +1368,45 @@ export const PROVIDER_REGISTRY: readonly ProviderDescriptor[] = Object.freeze([
     displayName: 'DevEco Code',
     logoClass: 'deveco',
     credits: { balance: true, dailyCheckin: false },
-    rateLimit: false,
+    channel: true,
+  },
+  {
+    /** 千问办公国内站（issue #273，双站凭据/域名/账号池完全隔离）。 */
+    id: 'qwenwork',
+    label: '千问办公',
+    displayName: '千问办公',
+    logoClass: 'qwenwork',
+    // settingsNamespace 刻意不写：新渠道不进 ≤0.1.6 老契约 20 家清单（provider-registry.spec.ts 硬断言）
+    // 千问办公无传统签到端点，将任务中心 EXECUTION 每日任务（每日上限 3 个）挂每日签到域。
+    credits: { balance: true, dailyCheckin: true },
+    creditPackages: true,
+    rateLimit: true,
+    channel: true,
+  },
+  {
+    /** 千问办公国际站（qwenwork.ai，与国内站账号体系独立）。 */
+    id: 'qwenworkintl',
+    label: '千问办公 (国际版)',
+    displayName: '千问办公 (国际版)',
+    logoClass: 'qwenwork',
+    // settingsNamespace 刻意不写：新渠道不进 ≤0.1.6 老契约 20 家清单（provider-registry.spec.ts 硬断言）
+    credits: { balance: true, dailyCheckin: true },
+    creditPackages: true,
+    rateLimit: true,
     channel: true,
   },
   {
     // 腾讯 Marvis（2026-11-09 接入）。
     //
-    // ## 为什么只有一条模型
+    // ## 目录：11 个文本模型（2026-12-23 对齐 magpie 插件）
     // 上游**没有模型目录端点**（累计试过 10 条候选路径，全 404 / 400），模型列表
-    // 只能静态兜底。2026-11-14 用户裁定：只显示一条，**上行槽位切到
-    // `deepseek-v4-pro-external`**（此前是 `main-auto`，展示名仍是 `DeepSeek V4.1 Flash`）。
-    // 两者真实下行**同一个**模型 `deepseek-v4-1-flash-261017`（响应体 `model` 可证，
-    // 2026-11-14 探针 2/2 稳定）；`hy3-*` / `claude-*` / `gpt-5.4` / `hunyuan-*`
-    // 本账号无授权（400 无效模型 id）或不在用户选择范围内 ⇒ **目录只列一条**。
+    // 只能静态兜底。2026-12-23 起目录对齐 magpie 插件的模型表：11 个文本模型
+    // （槽位 id 即展示名，10 个声明 `reasoning.efforts = low / high / max`，
+    // `hunyuan-turbos-vision` 无档位）；`marvis-image` 是文生图模型，不进对话目录。
     // ⚠️ 真实模型 id（`deepseek-v4-1-flash-261017`）**不能直传**：上游回
     //    `400 {"code":4130001,"msg":"客户端AI业务错误: 无效模型id"}`，
-    //    只有槽位名可作 `model` 上行 —— 归一逻辑见 `normalizeMarvisModelId`。
+    //    只有槽位名可作 `model` 上行 —— 归一逻辑见 `normalizeMarvisModelId`
+    //    （保留 `'0'` / 真实模型 id 两条 legacy alias）。
     //
     // ## 能力登记的依据
     // · `balance: true`：`POST /v3/marvis_get_wallet` 实测 200，
@@ -1406,10 +1433,10 @@ export const PROVIDER_REGISTRY: readonly ProviderDescriptor[] = Object.freeze([
   },
   {
     // Magicrew（超级麦吉国内站，2026-10-29 接入）。
-    // ⚠️ 位置要求（用户明确）：**排在 aggregate 之前 = 倒数第二**。
-    //    守因为未自定义 `providerOrder` 时，左栏完全按本表的**声明序**渲染
-    //    （`sortOpenProvidersByOrder` 对空序是恒等函数），排在 aggregate 之后
-    //    会让它在左栏落到聚合下面。守卫见 `provider-registry.spec.ts` 的
+    // ⚠️ 登记位置约定（用户明确）：**排在 aggregate 之前 = 倒数第二**。
+    //    左栏自 PR #276 起由 `buildRailSections` 按显示名排序、不再消费声明序
+    //    （旧口径「未自定义 providerOrder 时左栏按声明序渲染」已作废）；这里保留
+    //    相对位置约定与守卫。守卫见 `provider-registry.spec.ts` 的
     //    「★ magicrew 的声明序在 aggregate 之前（= 倒数第二）」那条（还锁了 `ia - im === 1`）。
     id: 'magicrew',
     label: '超级麦吉',

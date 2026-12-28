@@ -501,6 +501,388 @@ describe('Responses API 请求转换', () => {
       }, abort())).rejects.toThrow(/no usable message/)
     })
   })
+
+  // ⚠️⚠️ **真实缺陷回归**（Issue IKLRSH）：Codex 桌面端内置的 goal 扩展会往历史里
+  // 注入一条 `function_call_output`，它**没有 `call_id`** —— 因为它不是模型工具调用
+  // 的回执，而是客户端自己塞进上下文的「当前目标」附加文本（Codex 侧标记为
+  // `additional_context_tool_output`，字段只有 `id` / `name` / `namespace` / `output`）。
+  // 该条目被客户端**每轮原样重放** ⇒ 网关原先直接回 400
+  // （`function_call_output requires call_id`）⇒ **整条 Codex 会话永久不可用**
+  // （实测同一会话连续两次调用均 400，且报的是「请求错误」而非可自愈的形态）。
+  //
+  // 处置方向与 `name: ""` 那条同源：下游（`resolveToolPairing`）对这类坏数据是
+  // 「剔除并继续」，网关是最后一道防线 ⇒ 必须同取「剔除」，不取「400」。
+  describe('★ 缺 call_id 的 function_call_output 是剔除而不是 400（Issue IKLRSH）', () => {
+    // ⚠️ 形状取自**真机抓包**（Codex 桌面端 26.1218 的 rollout 日志），
+    // 不是自造：真实条目的 `id` 是 `fco_…` 形态（与 `fc_…` 的 function_call 不同），
+    // 且带 `namespace`。自造形状会漏掉「字段名恰好落在某条既有判据上」的巧合。
+    const goalObjectiveItem = {
+      type: 'function_call_output',
+      id: 'fco_01a2a5dc-1260-7373-9946-4d0791a1f33b',
+      name: 'goal_objective',
+      namespace: 'agent',
+      output: '把主菜单改造成手游化布局（底栏导航 + 中间关卡挑战选择）',
+    }
+
+    it('客户端注入的目标条目被剔除，请求不再 400', async () => {
+      const options = await toResponsesGenerateOptions({
+        model: 'minimax/MiniMax-M3.1-Flash',
+        input: [
+          { type: 'message', role: 'user', content: '继续任务' },
+          goalObjectiveItem,
+        ],
+      }, abort())
+
+      expect(options.messages).toHaveLength(1)
+      expect(options.messages[0].role).toBe('user')
+      // 剔除后不得残留任何工具结果（孤儿结果上游照样拒）。
+      expect(options.messages.filter(message => message.role === 'tool')).toHaveLength(0)
+      // ⚠️ 只断言条数/role 不够（对抗补测 X2）：若把目标文本并进上一条 user 的
+      // content，条数仍是 1、role 仍是 user，模型却照样看得到它 ——
+      // 探针实测这种变异下原断言仍全绿。必须直接断言目标文本不在任何消息内容里。
+      expect(JSON.stringify(options.messages)).not.toContain(goalObjectiveItem.output)
+    })
+
+    it('剔除**按条**进行：同批其它工具调用与结果不受影响', async () => {
+      const options = await toResponsesGenerateOptions({
+        model: 'minimax/MiniMax-M3.1-Flash',
+        input: [
+          { type: 'message', role: 'user', content: '继续任务' },
+          goalObjectiveItem,
+          { type: 'function_call', call_id: 'call_ok', name: 'read', arguments: '{}' },
+          { type: 'function_call_output', call_id: 'call_ok', output: 'file content' },
+        ],
+      }, abort())
+
+      const blocks = options.messages.flatMap(message => message.content ?? [])
+      expect(blocks.filter(block => block.type === 'tool-call')).toEqual([
+        { type: 'tool-call', id: 'call_ok', name: 'read', arguments: '{}' },
+      ])
+      // 好调用的回执**不能**被连带剔掉。
+      expect(options.messages.filter(message => message.role === 'tool').map(message => message.toolCallId))
+        .toEqual(['call_ok'])
+    })
+
+    it('带 call_id 的结果仍受配对约束（该 id 因坏调用失去配对时一并剔除）', async () => {
+      const options = await toResponsesGenerateOptions({
+        model: 'minimax/MiniMax-M3.1-Flash',
+        input: [
+          { type: 'message', role: 'user', content: '继续任务' },
+          { type: 'function_call', call_id: 'rs_bad', name: '', arguments: '{}' },
+          { type: 'function_call_output', call_id: 'rs_bad', output: 'nope' },
+        ],
+      }, abort())
+
+      expect(options.messages.filter(message => message.role === 'tool')).toHaveLength(0)
+    })
+
+    // ⚠️ **反向边界**：本次只放宽「缺 call_id」这一格。若某天把它放宽成
+    // 「凡是 function_call_output 都放过」，本例会红 —— 它守着「带 call_id 的
+    // 结果**仍**要经过配对校验」这条线。
+    it('带 call_id 但无任何调用引用的结果仍照常保留（既有行为，本次不收紧）', async () => {
+      const options = await toResponsesGenerateOptions({
+        model: 'minimax/MiniMax-M3.1-Flash',
+        input: [
+          { type: 'message', role: 'user', content: '继续任务' },
+          { type: 'function_call_output', call_id: 'call_unpaired', output: 'kept' },
+        ],
+      }, abort())
+
+      expect(options.messages.filter(message => message.role === 'tool').map(message => message.toolCallId))
+        .toEqual(['call_unpaired'])
+    })
+
+    // ⚠️ 对抗补测（X1）：上面 5 条共用同一条真机形状（带 id / name / namespace）。
+    // 若判据被特化成「只剔 goal_objective 这条」，别的缺失形状就漏网。
+    // 这里补**只有 type + output** 的最小缺失形状（无 id / name / namespace）：
+    // 它同样没有 call_id，必须一并剔除。
+    it('第二种缺失形状：只有 type + output（无 id/name/namespace）同样剔除', async () => {
+      const options = await toResponsesGenerateOptions({
+        model: 'minimax/MiniMax-M3.1-Flash',
+        input: [
+          { type: 'message', role: 'user', content: '继续任务' },
+          { type: 'function_call_output', output: '无 id 的孤儿结果文本' },
+        ],
+      }, abort())
+
+      expect(options.messages).toHaveLength(1)
+      expect(options.messages[0].role).toBe('user')
+      expect(options.messages.filter(message => message.role === 'tool')).toHaveLength(0)
+      expect(JSON.stringify(options.messages)).not.toContain('无 id 的孤儿结果文本')
+    })
+
+    // ⚠️ 对抗补测（M10c）：把 `if (callId === undefined) continue` 写成
+    // `if (raw.call_id === undefined) continue` 也能全绿 —— 空串 / null / 数字 /
+    // false / 对象 / 数组 会绕过 `nonEmptyString` 的判据，变成 toolCallId 为
+    // undefined（或被强转）的 tool 消息。判据必须落在**归一化结果**上：
+    // 只有非空字符串才算 id，其余一律剔除。
+    const badCallIds: Array<[string, unknown]> = [
+      ['空串', ''],
+      ['null', null],
+      ['数字', 123],
+      ['false', false],
+      ['对象', { id: 'x' }],
+      ['数组', []],
+    ]
+    it.each(badCallIds)('call_id 为 %s 的 function_call_output 也被剔除（只有非空字符串才算 id）',
+      async (_label, callId) => {
+        const options = await toResponsesGenerateOptions({
+          model: 'minimax/MiniMax-M3.1-Flash',
+          input: [
+            { type: 'message', role: 'user', content: '继续任务' },
+            { type: 'function_call_output', call_id: callId, output: 'nope' },
+          ],
+        }, abort())
+
+        expect(options.messages).toHaveLength(1)
+        expect(options.messages[0].role).toBe('user')
+        expect(options.messages.filter(message => message.role === 'tool')).toHaveLength(0)
+      })
+
+    // ⚠️ 对抗补测（M10b）：把判据改成 `callId.trim() === ''` 也全绿，但那会**改变**
+    // 既有行为 —— `nonEmptyString` 不 trim，纯空白 `call_id` 在改前改后都是
+    // 「有效 id」（只是配对不上任何调用，按既有「孤儿结果仍保留」规则照常保留）。
+    // 本 PR 只放宽「缺 call_id」这一格，**不改**空白 id 的现状 ⇒ 用用例锁死它。
+    it('call_id 为纯空白仍是有效 id：按既有「孤儿结果保留」规则保留（不改现状）', async () => {
+      const options = await toResponsesGenerateOptions({
+        model: 'minimax/MiniMax-M3.1-Flash',
+        input: [
+          { type: 'message', role: 'user', content: '继续任务' },
+          { type: 'function_call_output', call_id: '   ', output: 'kept' },
+        ],
+      }, abort())
+
+      const tools = options.messages.filter(message => message.role === 'tool')
+      expect(tools).toHaveLength(1)
+      expect(tools[0].toolCallId).toBe('   ')
+      expect(tools[0].content).toEqual([{ type: 'text', text: 'kept' }])
+    })
+
+    // ⚠️ 剔除到最后一条不剩时，必须报**原有的**「没有可用消息」错误，
+    // 而不是静默发一个空 messages 数组给上游。
+    it('目标条目是唯一内容时仍明确报错（不是静默发空历史）', async () => {
+      await expect(toResponsesGenerateOptions({
+        model: 'minimax/MiniMax-M3.1-Flash',
+        input: [goalObjectiveItem],
+      }, abort())).rejects.toThrow(/no usable message/)
+    })
+  })
+
+  // ⚠️⚠️ **真实缺陷回归**（Issue IKLRTX）：Codex 在 `view_image` 的工具结果之后会
+  // 注入一条 `developer` 消息（`<image_resize_notice>`，内容是「图片被缩放到多少
+  // 像素」的提示）。它**恰好落在工具调用与其结果之间** ⇒ 网关把 `developer` 转成
+  // system 消息后，wire 上出现「未配对的 tool-call → system → 它的结果」⇒
+  // 腾讯系上游直接回 **400 / 11148**（`displayMsg.zh`=「工具记录不完整，请新建任务」，
+  // 英文 `tool calls and tool results do not match`），Codex 侧显示为
+  // 「stream disconnected before completion」。
+  //
+  // ⚠️ **报错文案在骗人**：实测同一份失败会话里 `function_call` 与
+  // `function_call_output` 数量相等、无孤儿、无重复 id ⇒ 配对根本没坏。
+  //
+  // ⚠️ **判据是「有没有未配对的 tool-call 悬在前面」**（真机单变量对照）：
+  // `call → system → result` 触发；`call → result → assistant → system` 不触发；
+  // `call → assistant → system`（调用未配对）触发；同位置改挂 `user` 不触发；
+  // 同位置同角色只换普通文本内容**仍触发** ⇒ 与文案、与 notice 内容都无关。
+  describe('★ system/developer 不得插在未配对的 tool-call 与其结果之间（Issue IKLRTX）', () => {
+    /** 真机形态：Codex 注入的「图片被缩放」提示（developer 角色）。 */
+    const resizeNotice = {
+      type: 'message',
+      role: 'developer',
+      content: '<image_resize_notice>\nImage 1 of 1 in the preceding tool output was resized from 1179x2556 to 945x2048 pixels.\n</image_resize_notice>',
+    }
+
+    it('system 夹在调用与结果之间时，被推迟到结果之后（内容一字不改）', async () => {
+      const options = await toResponsesGenerateOptions({
+        model: 'buddy/kimi-k3.2-flash',
+        input: [
+          { type: 'message', role: 'system', content: 'You are a coding agent.' },
+          { type: 'message', role: 'user', content: '看这张图' },
+          { type: 'function_call', call_id: 'c1', name: 'view_image', arguments: '{"path":"/tmp/1.png"}' },
+          { type: 'message', role: 'system', content: '中间的 system' },
+          { type: 'function_call_output', call_id: 'c1', output: '图片内容' },
+          { type: 'message', role: 'user', content: '继续' },
+        ],
+      }, abort())
+
+      // ⚠️ **核心不变式**：wire 上不得出现「tool-call → system → tool 结果」。
+      // ⚠️ **断言完整 roles**（不是 count / index 的弱断言）：
+      // - 只看 count 或「第二条 system 在 tool 之后」时，**忘记 delete / 忘记 flush**
+      //   的变异会把 system 留到末尾、照样「在 tool 之后」而存活；
+      // - 末尾补一条 user U2 ⇒ 暂存的 system 必须**紧接 tool、在 U2 之前**，
+      //   否则「拖到末尾」会被精确顺序一眼抓住。
+      const roles = options.messages.map(message => message.role)
+      expect(roles).toEqual(['system', 'user', 'assistant', 'tool', 'system', 'user'])
+      // 内容一字不改（位置调整，不是丢弃，也不是改写）。
+      const systems = options.messages.filter(message => message.role === 'system')
+      expect(systems.map(message => message.content[0])).toEqual([
+        { type: 'text', text: 'You are a coding agent.' },
+        { type: 'text', text: '中间的 system' },
+      ])
+    })
+
+    it('developer 角色同样被推迟（真机形态：image_resize_notice）', async () => {
+      const options = await toResponsesGenerateOptions({
+        model: 'buddy/kimi-k3.2-flash',
+        input: [
+          { type: 'message', role: 'system', content: 'You are a coding agent.' },
+          { type: 'message', role: 'user', content: '看这张图' },
+          { type: 'function_call', call_id: 'c1', name: 'view_image', arguments: '{"path":"/tmp/1.png"}' },
+          resizeNotice,
+          { type: 'function_call_output', call_id: 'c1', output: '图片内容' },
+          { type: 'message', role: 'user', content: '继续' },
+        ],
+      }, abort())
+
+      const roles = options.messages.map(message => message.role)
+      // system（developer 转来的）紧接 tool 结果、在后续 user **之前**。
+      expect(roles).toEqual(['system', 'user', 'assistant', 'tool', 'system', 'user'])
+      // notice 内容**保留**（不能丢：模型要靠它知道图片被缩放过）。
+      const systems = options.messages.filter(message => message.role === 'system')
+      expect(systems.some(message => JSON.stringify(message.content).includes('image_resize_notice'))).toBe(true)
+    })
+
+    it('调用已配对时，system 的位置不变（不被无故挪动）', async () => {
+      const options = await toResponsesGenerateOptions({
+        model: 'buddy/kimi-k3.2-flash',
+        input: [
+          { type: 'message', role: 'system', content: 'You are a coding agent.' },
+          { type: 'message', role: 'user', content: '看这张图' },
+          { type: 'function_call', call_id: 'c1', name: 'view_image', arguments: '{"path":"/tmp/1.png"}' },
+          { type: 'function_call_output', call_id: 'c1', output: '图片内容' },
+          { type: 'message', role: 'system', content: '调用之后的 system' },
+          { type: 'message', role: 'user', content: '继续' },
+        ],
+      }, abort())
+
+      const roles = options.messages.map(message => message.role)
+      // ⚠️ 完整 roles：已配对时 system **原地不动** —— 紧接 tool、仍在 U2 之前。
+      // 只断言数量 / 「在 tool 之后」时，system 分支漏 flush（被拖到末尾）也过。
+      expect(roles).toEqual(['system', 'user', 'assistant', 'tool', 'system', 'user'])
+    })
+
+    it('多个未配对调用时，system 一律等到**全部**配对完成后才插入', async () => {
+      const options = await toResponsesGenerateOptions({
+        model: 'buddy/kimi-k3.2-flash',
+        input: [
+          { type: 'message', role: 'system', content: 'You are a coding agent.' },
+          { type: 'message', role: 'user', content: '看这几张图' },
+          { type: 'function_call', call_id: 'c1', name: 'view_image', arguments: '{"path":"/tmp/1.png"}' },
+          { type: 'function_call', call_id: 'c2', name: 'view_image', arguments: '{"path":"/tmp/2.png"}' },
+          { type: 'message', role: 'system', content: '中间的 system' },
+          { type: 'function_call_output', call_id: 'c1', output: '图一' },
+          { type: 'function_call_output', call_id: 'c2', output: '图二' },
+          { type: 'message', role: 'user', content: '继续' },
+        ],
+      }, abort())
+
+      const roles = options.messages.map(message => message.role)
+      // 两个 tool 结果都在中间那条 system **之前**，且 system 在后续 user 之前。
+      expect(roles).toEqual(['system', 'user', 'assistant', 'tool', 'tool', 'system', 'user'])
+    })
+
+    // ⚠️ **反向边界**：历史**本来就残缺**（调用没有结果可配对）时，暂存的 system
+    // 不能被整条丢掉 —— 模型仍要读到它（图片缩放说明是有用的上下文）。
+    // ⚠️ 这条路径下 wire 上仍是「调用 → system」，那是历史残缺导致的、上游如实
+    // 报错即可；本用例只保证**内容不丢**。
+    it('调用始终未配对时，system 落到末尾而不是被丢掉', async () => {
+      const options = await toResponsesGenerateOptions({
+        model: 'buddy/kimi-k3.2-flash',
+        input: [
+          { type: 'message', role: 'system', content: 'You are a coding agent.' },
+          { type: 'message', role: 'user', content: '看这张图' },
+          { type: 'function_call', call_id: 'c1', name: 'view_image', arguments: '{"path":"/tmp/1.png"}' },
+          { type: 'message', role: 'system', content: '末尾的 system' },
+        ],
+      }, abort())
+
+      const systems = options.messages.filter(message => message.role === 'system')
+      expect(systems.map(message => message.content[0])).toEqual([
+        { type: 'text', text: 'You are a coding agent.' },
+        { type: 'text', text: '末尾的 system' },
+      ])
+      expect(options.messages.map(message => message.role))
+        .toEqual(['system', 'user', 'assistant', 'system'])
+    })
+
+    it('多条暂存的 system 保持 FIFO 顺序（不得 reverse）', async () => {
+      const options = await toResponsesGenerateOptions({
+        model: 'buddy/kimi-k3.2-flash',
+        input: [
+          { type: 'message', role: 'system', content: 'S0' },
+          { type: 'message', role: 'user', content: '开始' },
+          { type: 'function_call', call_id: 'c1', name: 'view_image', arguments: '{}' },
+          { type: 'message', role: 'system', content: 'S A' },
+          { type: 'message', role: 'system', content: 'S B' },
+          { type: 'function_call_output', call_id: 'c1', output: '图' },
+          { type: 'message', role: 'user', content: '继续' },
+        ],
+      }, abort())
+
+      expect(options.messages.map(message => message.role))
+        .toEqual(['system', 'user', 'assistant', 'tool', 'system', 'system', 'user'])
+      expect(options.messages.filter(message => message.role === 'system'))
+        .toEqual([
+          expect.objectContaining({ content: [{ type: 'text', text: 'S0' }] }),
+          expect.objectContaining({ content: [{ type: 'text', text: 'S A' }] }),
+          expect.objectContaining({ content: [{ type: 'text', text: 'S B' }] }),
+        ])
+    })
+
+    it('名字不可用被 drop 的调用不污染 pending（S1 不被拖到末尾）', async () => {
+      const options = await toResponsesGenerateOptions({
+        model: 'buddy/kimi-k3.2-flash',
+        input: [
+          { type: 'message', role: 'user', content: '开始' },
+          { type: 'function_call', call_id: 'c1', name: '', arguments: '{}' },
+          { type: 'message', role: 'system', content: 'S1' },
+          { type: 'message', role: 'user', content: 'U2' },
+        ],
+      }, abort())
+
+      // 被 drop 的调用从未登记 ⇒ S1 立即落在原位（U2 之前）。
+      expect(options.messages.map(message => message.role)).toEqual(['user', 'system', 'user'])
+      expect(options.messages.filter(message => message.role === 'system'))
+        .toEqual([expect.objectContaining({ content: [{ type: 'text', text: 'S1' }] })])
+    })
+
+    it('重复 call_id：两个调用一个结果时，S 须等第二个结果或落末尾', async () => {
+      const input = (outputs: number) => [
+        { type: 'message', role: 'system' as const, content: 'S0' },
+        { type: 'message', role: 'user' as const, content: '开始' },
+        { type: 'function_call' as const, call_id: 'c1', name: 'view_image', arguments: '{}' },
+        { type: 'function_call' as const, call_id: 'c1', name: 'view_image', arguments: '{}' },
+        { type: 'message' as const, role: 'system', content: 'S1' },
+        ...Array.from({ length: outputs }, () => (
+          { type: 'function_call_output' as const, call_id: 'c1', output: '图' }
+        )),
+        { type: 'message' as const, role: 'user', content: 'U2' },
+      ]
+      const one = await toResponsesGenerateOptions({
+        model: 'buddy/kimi-k3.2-flash', input: input(1),
+      }, abort())
+      // 一个结果 → 仍剩一个未配对调用 ⇒ S1 不得提前插入，落到末尾（U2 之后）。
+      expect(one.messages.map(message => message.role))
+        .toEqual(['system', 'user', 'assistant', 'tool', 'user', 'system'])
+      const two = await toResponsesGenerateOptions({
+        model: 'buddy/kimi-k3.2-flash', input: input(2),
+      }, abort())
+      // 两个结果 → pending 清空 ⇒ S1 紧接第二个 tool、在 U2 之前。
+      expect(two.messages.map(message => message.role))
+        .toEqual(['system', 'user', 'assistant', 'tool', 'tool', 'system', 'user'])
+    })
+
+    it('开头的 system 不被无故挪动（[S0, U] 原样）', async () => {
+      const options = await toResponsesGenerateOptions({
+        model: 'buddy/kimi-k3.2-flash',
+        input: [
+          { type: 'message', role: 'system', content: 'S0' },
+          { type: 'message', role: 'user', content: '你好' },
+        ],
+      }, abort())
+
+      expect(options.messages.map(message => message.role)).toEqual(['system', 'user'])
+    })
+  })
 })
 
 describe('Responses API 输出（非流式）', () => {

@@ -115,6 +115,7 @@ import { WIRED_EXPIRY_PROVIDERS } from './aggregate-expiry.js'
 //   接线清单与理由见 `src/model-catalog.ts` 的 `invalidateCatalogCache` 注释。
 import { AGGREGATE_PROVIDER } from './aggregate-adapter.js'
 import { invalidateCatalogCache } from './model-catalog.js'
+import { notifyAnalyzeImageEnabledChanged } from './codearts-vision.js'
 // ⚠️ 类型导入：`promotionCandidates()` 的返回形状住在 `promotion-tooltip.ts`（与展示层
 //    共用同一份类型，避免「服务端一套、客户端一套」的漂移）。该模块**零 DOM、
 //    零网络**，宿主侧与浏览器侧都 import 它。
@@ -138,9 +139,6 @@ import {
 } from './minimax-product.js'
 import type { MinimaxAuth, StartedMinimaxLoginFlow } from './minimax-auth.js'
 import { isMinimaxRefreshable, minimaxCredentialExpiresAtMs } from './minimax.js'
-// ⚠️ `sanitizeMinimaxXff` 与存储层**同一份判据**：RPC 层必须在写盘**之前**用它
-//    判合法性（非法即不写），否则「先写后判」会静默清掉用户原有的有效设置。
-//    ⚠️ 不要在这里另写一份 IP 校验（同义判据分两处必然漂移）。
 // ⚠️ 合并 PR #131 时这里冲突过：master 侧新增了 `ROTATION_START_TIERS` /
 //    `isRotationStartTier`（S6 轮换起点），PR 侧新增了 `rate-limit-resume.*` 五个
 //    出口 —— 两边的 import **都要保留**（删任一侧都是静默失效：前者让轮换起点
@@ -151,7 +149,6 @@ import {
   SUBAGENT_START_MODES,
   isRotationStartTier,
   isSubagentStartMode,
-  sanitizeMinimaxXff,
 } from './jet-hub-store.js'
 // 「限流中断后解禁再继续」的状态出口（控制器在 `rate-limit-resume.ts` 的模块级
 // 单例上，见那个文件「为什么不给 registerJetHubRpc 加位置形参」的说明）。
@@ -206,6 +203,9 @@ import {
 // ⚠️ 2026-11-01：MagiCrew 国际版（`magicrewintl`）接入 —— 登录/导入/轮询分支
 //    两站共用同一份实现，只差这个 `product` 常量（host / webOrigin / 凭据 ref 前缀）。
 import { MAGICREW, MAGICREW_INTL } from './magicrew-product.js'
+import { QWENWORK, QWENWORKINTL } from './qwenwork-product.js'
+import { type QwenworkCredential } from './qwenwork.js'
+import type { QwenworkAuth } from './qwenwork-auth.js'
 // ⚠️ 腾讯 Marvis（2026-11-09，本 fork 独有）：OAuth（QQ / 微信）+ 从 magpie 导入。
 import { importCredentialFromMagpie, type MarvisAuth } from './marvis-auth.js'
 import { MARVIS } from './marvis-product.js'
@@ -347,6 +347,8 @@ import {
 import { ZCODE_CAPTCHA_FALLBACK, type ZcodeCaptchaConfig } from './zcode-captcha.js'
 import { buildCarrierPageHtml } from './zcode-carrier-page.js'
 import { pickTestModel,
+  clearedRateLimitCount,
+  needsPolicyFallbackProbe,
   resetAccount,
   resetAllAccounts,
   retestAccount,
@@ -478,11 +480,12 @@ import type {
   RpcGatewayStatusResponse,
   RpcGatewaySetEnabledRequest,
   RpcGatewaySetAllowLanRequest,
-  RpcMinimaxXffRequest,
-  RpcMinimaxXffResponse,
   RpcNativeSearchGetEnabledResponse,
   RpcNativeSearchSetEnabledRequest,
   RpcNativeSearchSetEnabledResponse,
+  RpcAnalyzeImageGetEnabledResponse,
+  RpcAnalyzeImageSetEnabledRequest,
+  RpcAnalyzeImageSetEnabledResponse,
   RpcReasoningDefaultGetEnabledResponse,
   RpcReasoningDefaultSetEnabledRequest,
   RpcReasoningDefaultSetEnabledResponse,
@@ -1058,7 +1061,7 @@ export interface CreditsEndpointDeps<
    *
    * ⚠️ 省略时本端点行为与升级前**逐字节相同**（未接线 = 无回写）。
    */
-  writeBalance?: (accountId: string, balance: CreditBalance) => void
+  writeBalance?: (accountId: string, balance: CreditBalance | null, extra?: RpcCreditsBalanceExtra) => void
   /**
    * ★ **共享余额读数缓存**的**读**出口（2026-10-16，issue IKMCOO 缺陷 1 + 用户要求）。
    *
@@ -1071,10 +1074,10 @@ export interface CreditsEndpointDeps<
    *
    * ⇒ 本钩子让端点**先吃共享读数**（含陈旧兼顶），命中即零网络请求。
    *
-   * ## ⚠️ 形状约束与 `writeBalance` 同源（端点响应有 `extra` 等额外字段）
+   * ## ⚠️ 形状约束：`extra` 现在**随读数一起缓存**（双审 F3）
    *
-   * 本钩子返回的是**折叠后的** `CreditBalance`（缓存里那份），**不含** `extra`
-   * ⇒ 命中时**不得**同时回传 `extra`，否则那是编造。
+   * 返回 `{ balance, stale, at, error?, extra? }`；`extra` 是上次成功读数
+   * 真实带回来的（ZCode `zcodeQuotaNote` / Gemini `accountTier`），不是编造。
    *
    * @param accountId - 账号池条目 id。
    * @param force - `true` 时跳过缓存（含兼顶），强制回源 —— 面板「刷新」按钮。
@@ -1554,6 +1557,8 @@ export interface CachedCreditBalance {
   at: number
   /** 失败原因（人话）；成功时为 `undefined`。 */
   error?: string
+  /** 读数附带的 `extra`（ZCode note / Gemini accountTier 等；双审 F3）。 */
+  extra?: RpcCreditsBalanceExtra
 }
 
 /**
@@ -1593,6 +1598,7 @@ export function cachedBalanceOf(
       balance: reading.value as CreditBalance,
       stale: reading.stale === true,
       at: reading.at,
+      ...reading.extra === undefined ? {} : { extra: reading.extra as RpcCreditsBalanceExtra },
       ...reading.error === undefined ? {} : { error: reading.error },
     }
   }
@@ -1710,7 +1716,9 @@ export async function collectCreditBalances<TCredential = BuddyCredential, TProd
      *
      * ⚠️ **必须排在解析凭据之前**：缓存命中时我们压根不需要凭据 ——
      * 而「凭据读不到」正是最该显示旧值的那种失败（凭据可能被并发续期覆盖）。
-     * ⚠️ 命中时**不设 `extra`**（缓存里那份没有该字段，见 `readCachedBalance` 注释）。
+     * ★ 命中时 `extra` **随读数一起还原**（双审 F3：缓存现在会存 `extra`，
+     *   见 `readCachedBalance` 注释）—— ZCode 的 `zcodeQuotaNote` 才不会在
+     *   命中缓存后丢失并被改写成「余额查询失败」。
      * ⚠️ 兼顶读数（`stale: true`）**照样回传**，并带上 `error` 让 UI 标注
      *    「本次查询失败，显示的是 HH:MM 的数据」—— 这正是用户 2026-10-16 的要求：
      *    拿不到新数据就读旧数据，而不是直接返回错误。
@@ -1724,6 +1732,10 @@ export async function collectCreditBalances<TCredential = BuddyCredential, TProd
       const cached = await deps.readCachedBalance(entry.id, { force: deps.force === true })
       if (cached !== undefined) {
         balance = cached.balance
+        // ★ 缓存的 extra 也要还原（ZCode note / Gemini accountTier；双审 F3）：
+        //   否则「有 note 的空额度行」命中缓存后会丢掉 note，甚至被改写成
+        //   「余额查询失败」。
+        extra = cached.extra
         /**
          * ★ **缓存层已经给过确定结论 ⇒ 本账号不再回源**
          *（2026-12-12 独立对抗审计 P1-3）。
@@ -1848,7 +1860,7 @@ export async function collectCreditBalances<TCredential = BuddyCredential, TProd
             balance = detailed.balance
             error = detailed.error
             extra = detailed.extra
-            if (balance === null && error === undefined) error = '余额查询失败'
+            if (balance === null && error === undefined && !extra?.zcodeQuotaNote) error = '余额查询失败'
           } else {
             balance = await fetchBalance(credential, product, entry.id)
             // 查询函数以 null 表示"查不到"（网络/业务码异常），与"余额为 0"不同
@@ -1872,7 +1884,12 @@ export async function collectCreditBalances<TCredential = BuddyCredential, TProd
     //    面板刚查过的那一条（同一个 `(provider, accountId)` 键）。
     //    ⚠️ 失败**不写**：失败是瞬时的，写进去会让折算侧把「刚失败过一次」当结论
     //    （`balance-cache.ts` 的 `write` 也自带这道守卫，两处一致）。
-    if (balance !== null) deps.writeBalance?.(entry.id, balance)
+    if (balance !== null || (error === undefined && extra !== undefined)) {
+      // ★ `balance === null` 也可写：只要它是**无 error 的确定结论**（ZCode 的
+      //   正常空额度 / 有可领计划的 note 行），共享缓存要能把 extra 一起存下来
+      //   （双审 F3）。失败读数（error 有值）仍然绝不写。
+      deps.writeBalance?.(entry.id, balance, extra)
+    }
   }
   return results
 }
@@ -2072,6 +2089,9 @@ export interface JetHubAuths {
    * 而按 id 查表（`authOf`）会把国际站账号分派到**国内站实例**上。
    */
   readonly minimaxintl: MinimaxAuth
+  /** 千问办公国内站与国际站实例（独立 provider id）。 */
+  readonly qwenwork?: QwenworkAuth
+  readonly qwenworkintl?: QwenworkAuth
   /**
    * Codely（Unity）的续期实例 —— **可选键**（2026-10-22 A6 接线）。
    *
@@ -3199,12 +3219,6 @@ function registerJetHubEndpoints(
     //    而兜底值可能已过期（那正是「集中在此避免三处各自拉取」要防的）。
     //    用惰性调用（不能先 await 成常量：缓存过期后拿到新版本这件事会失效）。
     lobsteraiClientVersion: () => lobsterai.resolveClientVersion(),
-    // ⚠️ **MiniMax 国际站的 XFF 必须在这里接上**（issue IKMEVG）：
-    //    `credits.*` 三个入口（余额 / 签到状态 / 领取）都走这张表，漏掉它
-    //    会让「面板里设了 XFF，但积分行仍然查询失败」—— 而推理/目录路径
-    //    直接读池、照常生效 ⇒ 症状只出现在积分，极难对应。
-    //    惰性读（用户随时可能改设置），不能固化成字符串。
-    minimaxXff: () => pool.minimaxXff(),
     // ⚠️ Gemini 的按账号 fetcher（Gitee issue IKLTZ2）：`credits.balances`
     // 是**用户点一下就等**的主路径，配了账号代理却不接 ⇒ 积分行恒报
     // 「配额查询网络失败」，而推理路径却正常 —— 症状割裂、极难对应。
@@ -3215,7 +3229,6 @@ function registerJetHubEndpoints(
     // 不接它 ⇒ 配好代理后对话能用、**积分行与一键签到却仍失败**，
     // 症状与 issue IKMEVG 逐字相同。
     // ⚠️ 与 `src/index.ts` 的 `creditsTable` 是**两个独立调用**，必须同改
-    //（本仓库记过「只接一处」的复发形态：minimaxXff 就漏过一次）。
     minimaxIntlFetchFor: (accountId) => minimaxIntlFetchForAccount(accountId),
     // DevEco 余额查询使用同一按账号网络路由。
     devecoFetchFor: (accountId) => getChannelFetcher(DEVECO.id, accountId),
@@ -3382,6 +3395,8 @@ function registerJetHubEndpoints(
     //    漏登记的后果与 issue IKKHL5 逐字相同：积分行报「未登录」而上游其实
     //    只需一次 refresh，且**日志零字**。
     MINIMAX_INTL.id,
+    QWENWORK.id,
+    QWENWORKINTL.id,
     GEMINI.id,
     // DevEco access token 由长期 JWT 续期；其余额能力已启用，必须参与积分前自愈。
     DEVECO.id,
@@ -4132,6 +4147,8 @@ function registerJetHubEndpoints(
    * 一起清；只有 `account.list` 的收口需要它来判断「够老了吗」。
    */
   const magicrewBrowserLoginPendingAt = new Map<string, number>()
+  /** 千问网页授权登录的 close 句柄（按占位 accountId 索引，登录收尾或删号时清理并中止轮询）。 */
+  const qwenworkBrowserFlows = new Map<string, () => void>()
   /**
    * 百智云「补登录态」在途表（2026-11-02）。
    *
@@ -6076,6 +6093,103 @@ function registerJetHubEndpoints(
          * ⚠️ `guid` 每次登录都**新造**（token 与设备绑定，用本机 svid 会让多个
          *    账号互相顶号）⇒ 它绝不能当身份判据。
          */
+        /** 千问办公（国内 qwenwork / 国际 qwenworkintl）：网页授权、桌面端导入、PAT 三条路径。 */
+        if (provider === QWENWORK.id || provider === QWENWORKINTL.id) {
+          const qwProduct = provider === QWENWORK.id ? QWENWORK : QWENWORKINTL
+          const qwAuth = provider === QWENWORK.id ? auths.qwenwork : auths.qwenworkintl
+          if (qwAuth === undefined) return { ok: false as const, error: { code: 'bad-request' as const, message: `unsupported provider: ${provider}` } }
+          const rawMode = typeof req.qwenworkMode === 'string' ? req.qwenworkMode : (typeof req.mode === 'string' ? req.mode : 'web')
+          const reqExtra = req as { token?: unknown; pat?: string }
+          const patValue = [reqExtra.pat, reqExtra.token, req.password].find((v): v is string => typeof v === 'string' && v.trim() !== '')?.trim() ?? ''
+          const qwMode: 'pat' | 'local' | 'web' = patValue !== '' || rawMode === 'pat' ? 'pat' : (rawMode === 'local' || rawMode === 'local-browser' || rawMode === 'desktop' || rawMode === 'magpie-import') ? 'local' : 'web'
+          // 同身份卡反查（防御兜底）：底层 saveLoginCredential 正常已合并并回填，仅当
+          // 传入 refName/accountId 未命中时按 user_id/sub 再扫一遍池内同 provider 条目；
+          // 单次登录仅在异常兜底路径调用，非热路径，遍历条目逐条 currentCredential 的
+          // 异步读开销可接受（通常池内仅个位数账号）。
+          const findAccountByIdentity = async (cred: QwenworkCredential, excludeId?: string): Promise<ProviderAccountEntry | undefined> => {
+            const uid = (cred.user_id ?? cred.sub ?? '').trim()
+            if (uid === '') return undefined
+            for (const item of pool.listAccountsByProvider(qwProduct.id)) {
+              if (excludeId !== undefined && item.id === excludeId) continue
+              const parsed = await qwAuth.currentCredential(item.credentialRef).catch(() => undefined)
+              if (parsed !== undefined && (parsed.user_id ?? parsed.sub ?? '').trim() === uid) return item
+            }
+            return undefined
+          }
+          if (qwMode !== 'web') {
+            try {
+              if (qwMode === 'pat' && patValue === '') throw new Error('请填写个人令牌 PAT')
+              const cred = qwMode === 'pat'
+                ? await qwAuth.loginWithPat(patValue, { pool, refName, accountId: id })
+                : await qwAuth.importDesktopLogin({ pool, refName, accountId: id })
+              // 优先本次传入的占位 id（saveLoginCredential 按 options.accountId 建/更卡），
+              // 其次同 refName 条目（命中身份合并时实际落库的旧卡），最后按同身份反查兜底。
+              const realEntry = pool.findAccount(id)
+                ?? pool.listAccountsByProvider(qwProduct.id).find((item) => item.credentialRef === refName)
+                ?? await findAccountByIdentity(cred)
+              if (realEntry !== undefined) {
+                const missingNickname = !realEntry.nickname || realEntry.nickname === id
+                const needsPatch = missingNickname || realEntry.expiresAt === undefined
+                if (needsPatch) {
+                  await pool.updateAccount(realEntry.id, {
+                    ...(missingNickname && cred.nickname ? { nickname: cred.nickname } : {}),
+                    ...(realEntry.expiresAt === undefined ? { expiresAt: cred.expires_at } : {}),
+                    refreshable: Boolean(cred.refresh_token),
+                  }).catch(() => undefined)
+                }
+                return {
+                  ok: true as const,
+                  value: { accountId: realEntry.id, done: true, success: true, ...(realEntry.id !== id ? { reused: true } : {}) },
+                }
+              }
+              // 防御兜底：底层未能写入账号池时按原逻辑建条目。
+              await qwAuth.saveCredential(refName, cred)
+              try {
+                await pool.addAccount({
+                  id, provider, nickname: cred.nickname || id, enabled: true, credentialRef: refName,
+                  createdAt: Date.now(), expiresAt: cred.expires_at, refreshable: Boolean(cred.refresh_token),
+                })
+              } catch (addErr) {
+                await ctx.credentials.unset(credentialRef(refName)).catch(() => undefined)
+                throw addErr
+              }
+              return { ok: true as const, value: { accountId: id, done: true, success: true } }
+            } catch (err) {
+              return { ok: false as const, error: { code: 'bad-request', message: err instanceof Error ? err.message : String(err) } }
+            }
+          }
+          // 网页授权（PKCE）：建占位（不写占位凭据！login.poll 只判凭据非空），后台等 startLogin.persisted 落库。
+          await pool.addAccount({ id, provider, nickname: id, enabled: true, credentialRef: refName, createdAt: Date.now(), refreshable: true })
+          let started: ReturnType<QwenworkAuth['startLogin']>
+          try {
+            started = qwAuth.startLogin({ accountId: id, refName, pool })
+          } catch (err) {
+            await pool.removeAccount(id).catch(() => undefined)
+            recordLoginFailure(id, err)
+            return { ok: false as const, error: { code: 'bad-request', message: err instanceof Error ? err.message : String(err) } }
+          }
+          qwenworkBrowserFlows.set(id, started.close)
+          const persisted = started.persisted
+            ?? started.result.then((cred) => ({ credential: cred, refName, accountId: id }))
+          void persisted.then(async ({ refName: actualRef, accountId: actualAccountId }) => {
+            const mergedAccountId = actualAccountId ?? id
+            const mergedElsewhere = actualRef !== refName || mergedAccountId !== id
+            if (!mergedElsewhere) return
+            // 合并到已有卡（目标 id 不是本次占位）：先确认目标卡存在，再清理孤儿占位卡，最后记重定向
+            // （与 login.poll 的 !entry 顺序配合；同 ref 共用时绝不删占位，防误 unset 刚写好的凭据）。
+            if (mergedAccountId !== id) {
+              if (pool.findAccount(mergedAccountId) === undefined) return
+              if (pool.findAccount(id)?.credentialRef !== actualRef) {
+                await pool.removeAccount(id).catch(() => undefined)
+              }
+              rememberLoginMergedRedirect(id, mergedAccountId)
+            }
+          }).catch((err) => { void failLogin(id, err) }).finally(() => {
+            if (qwenworkBrowserFlows.get(id) === started.close) qwenworkBrowserFlows.delete(id)
+          })
+          return { ok: true as const, value: { accountId: id, loginUrl: started.loginUrl } }
+        }
+
         if (provider === MARVIS.id && req.mode === 'magpie-import') {
           /**
            * ## 为什么默认由**宿主**去读文件
@@ -7771,7 +7885,7 @@ function registerJetHubEndpoints(
            * `setMinimaxIntlProxy` 而不是直接塞字段：那里有「空串删键」的口径。
            *
            * ⚠️ 查池必须过 `typeof pool.listAccountsByProvider === 'function'`
-           * （与 `minimaxXff` 同款防御）：单测/旧接线可能传**只实现了一部分方法**
+           * （同款防御）：单测/旧接线可能传**只实现了一部分方法**
            * 的池替身，直接调会在那种替身上抛 `TypeError`（实测：
            * `minimax-intl.spec.ts` 的登录组替身只有 `listAccounts`）——
            * 读不到池时**宁可跳过继承**，也不能让登录直接崩。
@@ -8307,7 +8421,7 @@ function registerJetHubEndpoints(
 
           let started
           try {
-            started = await autoclawAuthForProvider.startLogin({ refName })
+            started = await autoclawAuthForProvider.startLogin({ refName, accountId: id })
           } catch (error) {
             void pool.removeAccount(id).catch(() => {})
             const reason = error instanceof Error ? error.message : String(error)
@@ -8333,7 +8447,7 @@ function registerJetHubEndpoints(
              *   失败则抛错 → 落到下面的 `.catch` → `failLogin()` 记终态，
              *   占位条目被清理，用户看到指向性错误而不是一条死凭据。
              */
-            await autoclawAuthForProvider.verifyCredentialSite(credential)
+            await autoclawAuthForProvider.verifyCredentialSite(credential, id)
             const ref = credentialRef(refName)
             /**
              * ⚠️⚠️ **同账号去重**（2026-11-02 加，接的是 2026-10-19 那次真机报障的同款防线）。
@@ -8819,6 +8933,25 @@ function registerJetHubEndpoints(
         if (pendingFlow !== undefined) {
           pendingAstudioFlowState.delete(req.accountId)
           void pendingFlow.close().catch(() => {})
+        }
+        const qwClose = qwenworkBrowserFlows.get(req.accountId)
+        if (qwClose !== undefined) {
+          qwenworkBrowserFlows.delete(req.accountId)
+          try {
+            qwClose()
+          } catch {
+            // close 仅中止本地轮询，抛错不阻断删号。
+          }
+        }
+        // 千问办公删号墓碑：先打墓碑并清凭据，防止删号后迟到刷新/登录写回复活。
+        const qwTarget = pool.findAccount(req.accountId)
+        if (qwTarget !== undefined && (qwTarget.provider === QWENWORK.id || qwTarget.provider === QWENWORKINTL.id)) {
+          const sharedRef = pool.listAccountsByProvider(qwTarget.provider)
+            .some((a) => a.id !== qwTarget.id && a.credentialRef === qwTarget.credentialRef)
+          if (!sharedRef) {
+            const qwAuth = qwTarget.provider === QWENWORK.id ? auths.qwenwork : auths.qwenworkintl
+            if (qwAuth !== undefined) await qwAuth.invalidateRef(qwTarget.credentialRef).catch(() => undefined)
+          }
         }
         await pool.removeAccount(req.accountId)
         return { ok: true, value: undefined }
@@ -9854,7 +9987,7 @@ function registerJetHubEndpoints(
           return { ok: false, error: { code: 'bad-request', message: '需要 11 位有效手机号（phone）' } }
         }
         if (req.provider === AUTOCLAW.id) {
-          const sendRes = await autoclaw.sendVerificationCode(phone)
+          const sendRes = await autoclaw.sendVerificationCode(phone, req.accountId)
           if (!sendRes.ok) {
             return { ok: false, error: { code: 'send-failed', message: sendRes.error ?? '验证码发送失败' } }
           }
@@ -9893,7 +10026,7 @@ function registerJetHubEndpoints(
         }
         if (req.provider === AUTOCLAW.id) {
           try {
-            const loginRes = await autoclaw.loginWithCode(pending.phone, req.code, account.credentialRef)
+            const loginRes = await autoclaw.loginWithCode(pending.phone, req.code, account.credentialRef, req.accountId)
             if (!loginRes.ok || !loginRes.credential) {
               return {
                 ok: true,
@@ -10241,18 +10374,45 @@ function registerJetHubEndpoints(
       // 重测发一次最小对话请求：正常返回才清除标记，仍受限则保留并回报原因。
       case 'account.retest': {
         const req = payload as RpcRetestAccountRequest
-        const account = await retestAccount(pool, req.accountId)
+        // 账号仅有 `policyBlockedAtMs`（如 raccoon [200109]）而没有模型冷却时，
+        // 补测目录里**有该模型标记优先、否则前 3 个**模型；全部通过才清账号级封禁。
+        const entry = pool.findAccount(req.accountId)
+        const needPolicyProbe = entry !== undefined && needsPolicyFallbackProbe(entry)
+        const blockedFallbackModels = needPolicyProbe
+          ? (await fullCatalogIds(ctx, modelAdapters, entry.provider)).ids.slice(0, 3)
+          : undefined
+        const account = await retestAccount(pool, req.accountId, {
+          ...blockedFallbackModels === undefined ? {} : { blockedFallbackModels },
+        })
         return {
           ok: true,
-          value: { accounts: [account], clearedCount: account.cleared.length },
+          value: { accounts: [account], clearedCount: clearedRateLimitCount(account) },
         }
       }
 
       // 重测该 provider 下的全部账号。**包含已停用账号**——用户明确要求
       // 停用账号也能重测（停用只影响自动选择，不影响手动排查）。
+      //
+      // ⚠️ 账号级封禁（如 raccoon [200109]）没有 `modelRateLimits`，不注入目录模型
+      //    时纯 policy 账号会被 `retestAccount` 直接短路（tested=0、永远清不掉封禁）。
+      //    与 `account.retest` 同口径：每个 provider 只读一次目录、取前 3 个模型；
+      //    没有纯 policy 账号时不读目录（不让普通重测白等目录 I/O）。
       case 'account.retestAll': {
         const req = payload as RpcRetestAllRequest
-        const value = await retestAllAccounts(pool, req.provider)
+        const entries = pool.listAccountsByProvider(req.provider)
+        const fallbackByProvider = new Map<string, readonly string[]>()
+        for (const entry of entries) {
+          if (!needsPolicyFallbackProbe(entry) || fallbackByProvider.has(entry.provider)) continue
+          fallbackByProvider.set(
+            entry.provider,
+            (await fullCatalogIds(ctx, modelAdapters, entry.provider)).ids.slice(0, 3),
+          )
+        }
+        const value = await retestAllAccounts(pool, req.provider, {
+          ...(fallbackByProvider.size === 0
+            ? {}
+            : { blockedFallbackModels: (entry: { provider: string }) => fallbackByProvider.get(entry.provider) }),
+        })
         return { ok: true, value }
       }
 
@@ -10572,37 +10732,54 @@ function registerJetHubEndpoints(
           const results: RpcCreditsClaimAllResponse['results'] = []
           const outcomes: ClaimOutcome[] = []
           for (const account of accounts) {
-            const resolved = await ctx.credentials.resolve(credentialRef(account.credentialRef))
             let accountOutcomes: ClaimOutcome[]
-            if (!resolved) {
-              accountOutcomes = [{ kind: 'failed', code: -1, message: '凭据未配置' }]
-            } else {
-              let credential: ZcodeCredential | undefined
-              try {
-                credential = JSON.parse(resolved.value) as ZcodeCredential
-              } catch {
-                credential = undefined
-              }
-              if (credential === undefined) {
-                accountOutcomes = [{ kind: 'failed', code: -1, message: '凭据解析失败' }]
+            /**
+             * ★ 逐账号 try/catch（双审 F2 必改）：
+             * `fetchZcodeClaimablePlans` 对 401/429、业务码非 0、结构异常与网络错误
+             * 按 issue #285 一律**抛**；`fetchAllClaimablePlans` 仅在 marketing 非空时
+             * 吞掉 preview 错误，否则原样 rethrow ⇒ 一个账号 preview 失败就会让整个
+             * `credits.claimAll` reject，其余账号的领取结果全丢。
+             * ⇒ 与 `collectClaimResults` 同款：resolve 与 claimDailyFor 一起罩在
+             *   per-account try 里，异常只影响该账号（failed/-1），继续下一个账号。
+             */
+            try {
+              const resolved = await ctx.credentials.resolve(credentialRef(account.credentialRef))
+              if (!resolved) {
+                accountOutcomes = [{ kind: 'failed', code: -1, message: '凭据未配置' }]
               } else {
-                /**
-                 * captcha 回调：每次都现产一个新 param。
-                 * 缺浏览器时抛错由 `claimDailyFor` 内部转成可读的
-                 * failed outcome（不让整个端点失败）。
-                 *
-                 * ⚠⚠ **必须原样把 `config` 透传给 `mintCaptcha`**（真实缺陷，
-                 * Gitee issue IKJNPS）。region 与 param 必须是**同一份配置**签出来的：
-                 * 阿里云验签成对校验二者，不一致即 `400 / 3007`。此前这里**自己**去
-                 * 拉一份 captcha 配置（拿到的是服务端真实 region，如 `sgp`），
-                 * 而 `claimDailyFor` 的 region 走兜底常量 `cn` ⇒ 非 cn 区账号
-                 * 「一键领取」100% 失败（用户报障：15/15 全部 captcha 校验失败）。
-                 * 现在配置由 `claimDailyWith` 解析一次并传进来，两边天然同源。
-                 */
-                accountOutcomes = await zcode.claimDailyFor(credential, async (config) => {
-                  return await zcode.mintCaptcha(config)
-                })
+                let credential: ZcodeCredential | undefined
+                try {
+                  credential = JSON.parse(resolved.value) as ZcodeCredential
+                } catch {
+                  credential = undefined
+                }
+                if (credential === undefined) {
+                  accountOutcomes = [{ kind: 'failed', code: -1, message: '凭据解析失败' }]
+                } else {
+                  /**
+                   * captcha 回调：每次都现产一个新 param。
+                   * 缺浏览器时抛错由 `claimDailyFor` 内部转成可读的
+                   * failed outcome（不让整个端点失败）。
+                   *
+                   * ⚠⚠ **必须原样把 `config` 透传给 `mintCaptcha`**（真实缺陷，
+                   * Gitee issue IKJNPS）。region 与 param 必须是**同一份配置**签出来的：
+                   * 阿里云验签成对校验二者，不一致即 `400 / 3007`。此前这里**自己**去
+                   * 拉一份 captcha 配置（拿到的是服务端真实 region，如 `sgp`），
+                   * 而 `claimDailyFor` 的 region 走兜底常量 `cn` ⇒ 非 cn 区账号
+                   * 「一键领取」100% 失败（用户报障：15/15 全部 captcha 校验失败）。
+                   * 现在配置由 `claimDailyWith` 解析一次并传进来，两边天然同源。
+                   */
+                  accountOutcomes = await zcode.claimDailyFor(credential, async (config) => {
+                    return await zcode.mintCaptcha(config)
+                  })
+                }
               }
+            } catch (error) {
+              ctx.logger?.warn?.(`[jet-hub] credits.claimAll 账号 ${account.id} 失败: ${String(error)}`)
+              accountOutcomes = [{
+                kind: 'failed', code: -1,
+                message: error instanceof Error ? error.message : String(error),
+              }]
             }
             // ⚠ 一个账号可能有多条 outcome（多个 plan）——
             // `RpcCreditsClaimAccountResult` 只装一条，故逐条展开。
@@ -11346,8 +11523,12 @@ function registerJetHubEndpoints(
           ...balanceCacheOf() === undefined
             ? {}
             : {
-                writeBalance: (accountId, balance) =>
-                  balanceCacheOf()!.write(req.provider, accountId, { at: Date.now(), value: balance }),
+                writeBalance: (accountId, balance, extra) =>
+                  balanceCacheOf()!.write(req.provider, accountId, {
+                    at: Date.now(),
+                    value: balance,
+                    ...extra === undefined ? {} : { extra },
+                  }),
                 /**
                  * ★ 载荷的 `force`（面板「刷新积分」按钮，2026-10-16 审计 P1-1）。
                  *
@@ -13087,7 +13268,8 @@ function registerJetHubEndpoints(
         // 与 provider.status 同级的轻量读取：池内进程内存副本，无任何 IO。
         const value: RpcGetProviderOrderResponse = {
           order: pool.providerOrder(),
-          // 与顺序一起回传：客户端只需一次往返就能决定 rail 已关闭组怎么排。
+          // 与顺序一起回传（兼容字段）：旧客户端一次往返即可决定 rail 已关闭组怎么排；
+          // 当前客户端侧栏按显示名排序、不消费它（PR #276），仅弹窗用 order。
           closedFollowsOrder: pool.closedProviderFollowsOrder(),
         }
         return { ok: true, value }
@@ -13121,8 +13303,9 @@ function registerJetHubEndpoints(
             error: { code: 'bad-request', message: 'enabled 必须是布尔值' },
           }
         }
-        // 只改 rail 已关闭组的展示顺序；分组判据、开关状态与持久化的
-        // providerOrder 本身都不受影响（弹窗侧自 2026-10-26 起无条件跟随）。
+        // 兼容旧客户端：只改旧版 rail 已关闭组的展示顺序；当前侧栏不消费本偏好
+        // （PR #276 起按显示名排序）。分组判据、开关状态与持久化的 providerOrder
+        // 本身都不受影响。
         await pool.setClosedProviderFollowsOrder(req.enabled)
         ctx.logger.info(
           `[jet-hub] ${req.enabled ? '打开' : '关闭'}「已关闭供应商跟随手动排序」`,
@@ -13721,6 +13904,63 @@ function registerJetHubEndpoints(
           + `${req.enabled ? '' : '（所有渠道改用 DeepSeek 官方搜索）'}`,
         )
         const value: RpcNativeSearchSetEnabledResponse = { enabled: pool.nativeWebSearchEnabled() }
+        return { ok: true, value }
+      }
+
+      // ── 「analyzeImage 识图工具」总开关（Jet Hub 设置页的开关）──
+      //
+      // 语义：**开**（默认）= `analyzeImage` 按既有行为注册并注入 codearts 文本
+      // 模型的路由；**关** = 工具全局不启用 —— 逐请求从**所有**渠道的工具表里
+      // 摘掉（`codearts-vision.ts` 的 `withRoutedProvider` 全局关分支），工具自身
+      // `execute` 兜底拒绝。两侧都每次现读 ⇒ 热切换立即生效，无需重启。
+      case 'analyzeImage.getEnabled': {
+        const value: RpcAnalyzeImageGetEnabledResponse = { enabled: pool.analyzeImageEnabled() }
+        return { ok: true, value }
+      }
+
+      case 'analyzeImage.setEnabled': {
+        const req = payload as RpcAnalyzeImageSetEnabledRequest
+        // ⚠️ 与 `gateway.setEnabled` 同约定：**不做默认值猜测** ——
+        // 默认成 true 会静默打开用户特意关闭的开关。
+        if (typeof req.enabled !== 'boolean') {
+          return { ok: false, error: { code: 'bad-request', message: '非空布尔 enabled 必填' } }
+        }
+        /**
+         * ⚠️⚠️ **通知注册层必须放在 `finally`**（正向审计 2026-12-26）：
+         * `AccountPool.setAnalyzeImageEnabled` 是「**先翻内存缓存、再 await 落盘**」，
+         * 落盘失败时缓存已经翻面。若通知只写在 await 之后，失败那次就成了
+         * 「缓存=关、注册表=仍注册」的半个状态 —— 正是本 PR 要消灭的形态。
+         * 放 finally 后，注册表永远跟着**缓存**（而非落盘结果）走。
+         */
+        let saveError: unknown
+        try {
+          await pool.setAnalyzeImageEnabled(req.enabled)
+        } catch (error) {
+          saveError = error
+        } finally {
+          // ⚠️⚠️ **必须显式通知注册层**（2026-12-26 真实缺陷的修法）：
+          // 摘除包装与 execute 兜底虽然每次现读，但**注入上下文的工具声明**来自
+          // 注册表（`systemPrompt.assemble` 的 `assembly.tools`，PTC 模式下还有
+          // `tools:sdk` 提示段）—— 只改开关不注销，模型仍会被告知「有这个工具」。
+          // 故这里必须让 `installAnalyzeImage` 的订阅者真正注册/注销一次。
+          notifyAnalyzeImageEnabledChanged()
+        }
+        if (saveError !== undefined) {
+          return {
+            ok: false,
+            error: {
+              code: 'server-error',
+              message: `开关已在本进程生效，但落盘失败（重启后会回到旧值）：${
+                saveError instanceof Error ? saveError.message : String(saveError)
+              }`,
+            },
+          }
+        }
+        ctx.logger.info(
+          `[jet-hub] ${req.enabled ? '打开' : '关闭'}analyzeImage 识图工具`
+          + `${req.enabled ? '' : '（该工具全局不启用：所有渠道的工具表不再注入，直调兜底拒绝）'}`,
+        )
+        const value: RpcAnalyzeImageSetEnabledResponse = { enabled: pool.analyzeImageEnabled() }
         return { ok: true, value }
       }
 
@@ -14474,75 +14714,6 @@ function registerJetHubEndpoints(
             : '[jet-hub] 面板入口：仅设置页（主导航那一行已注销）',
         )
         const value: RpcPanelEntrySetResponse = { entry: pool.panelEntry() }
-        return { ok: true, value }
-      }
-
-      /**
-       * ── MiniMax 国际站的 `X-Forwarded-For` 设置（issue IKMEVG，2026-10-17）──
-       *
-       * 背景：`agent.minimax.io` 按**出口 IP 国别**把中国大陆来源 307 到中国站，
-       * 于是国际站账号在大陆网络下**永远**拿不到数据面（与 token 有效性无关）。
-       * 面板上给一个输入框让用户填海外 IP 绕开这个分流。
-       *
-       * ⚠️ **读了就回传归一后的实际值**（`sanitizeMinimaxXff` 的结果），而不是
-       * 用户填的原文：非法值会被归一成 `undefined`（= 不附头），UI 照返回值
-       * 渲染，用户能立刻看出「我填的没生效」—— 静默保存一个坏值最糟。
-       */
-      case 'minimax.getXff': {
-        const value: RpcMinimaxXffResponse = { xff: pool.minimaxXff() ?? '' }
-        return { ok: true, value }
-      }
-
-      case 'minimax.setXff': {
-        const req = payload as RpcMinimaxXffRequest
-        // ⚠️ 与 `nativeSearch.setEnabled` 同约定：**不做默认值猜测**。
-        //    但这里允许空串（语义 = 清除），故判据是「必须是字符串」而不是「非空」。
-        if (typeof req.xff !== 'string') {
-          return { ok: false, error: { code: 'bad-request', message: '字符串 xff 必填（空串表示清除）' } }
-        }
-        /**
-         * ⚠️⚠️ **归一必须前移到这里，非法值绝不落盘**（真实缺陷，2026-10-17 审计打穿）。
-         *
-         * ## 修前是什么样
-         *
-         * 初版是「先 `await pool.setMinimaxXff(req.xff)`，再判 `after === undefined`」。
-         * 而 `setMinimaxXff` 内部会 `sanitizeMinimaxXff` 后**无条件写缓存并落盘**。
-         * ⇒ 用户已经设好 `8.8.8.8`，之后手滑填了 `my.proxy.example`：
-         *
-         * ```
-         * 设置有效值后： "8.8.8.8"
-         * 填入非法值后： undefined      ← 原有的有效设置被静默清掉
-         * ```
-         *
-         * 而 UI 的 catch 只 `setNotice`、不重置 draft ⇒ 面板**仍显示旧值**，
-         * 用户下次重启才发现「又开始 307」，全程零提示。
-         *
-         * ## 现在的口径
-         *
-         * 先归一；**非法就原样返回 `bad-request`，一个字节都不写**（内存与磁盘都不动）。
-         * 空串是合法输入（= 清除），会被归一成 `undefined` 并真的清掉。
-         */
-        const trimmed = req.xff.trim()
-        const normalized = sanitizeMinimaxXff(req.xff)
-        if (trimmed.length > 0 && normalized === undefined) {
-          return {
-            ok: false,
-            error: {
-              code: 'bad-request',
-              message: '只接受 IPv4 / IPv6 字面量（例如 8.8.8.8），不接受主机名或逗号分隔的链'
-                + '；原有设置未改动',
-            },
-          }
-        }
-        const before = pool.minimaxXff()
-        await pool.setMinimaxXff(req.xff)
-        const after = pool.minimaxXff()
-        ctx.logger.info(
-          after === undefined
-            ? '[jet-hub] 已清除 MiniMax 国际站 X-Forwarded-For（不再绕过分流）'
-            : `[jet-hub] 已设置 MiniMax 国际站 X-Forwarded-For（${before === after ? '未变' : '已更新'}）`,
-        )
-        const value: RpcMinimaxXffResponse = { xff: after ?? '' }
         return { ok: true, value }
       }
 

@@ -473,8 +473,17 @@ function callIdAvailability(list: readonly unknown[]): { dropped: Set<string>; k
  * ⚠️ **配对的 `function_call_output` 必须一并剔除**：只剔调用会留下孤儿工具结果，
  * 上游照样拒（`resolveToolPairing` 两侧都管，同因）。
  *
- * ⚠️ `call_id` 缺失、`arguments` 不是字符串**仍报错**：那是真·形状错误，无 id 也
- * 就无从在两侧配对。判据只放宽「名字」这一格 —— 正是客户端反复重放的那个字段。
+ * ⚠️ **上述「仍报错」只对 `function_call` 成立**：`function_call` 的 `call_id` 缺失、
+ * `arguments` 不是字符串**仍报错** —— 那是真·形状错误，无 id 也就无从在两侧配对。
+ * `function_call_output` 的 `call_id` 缺失**已改为剔除**（见下）。
+ * 本函数共放宽两格：`function_call` 的名字，与 `function_call_output` 缺 `call_id`。
+ *
+ * ## ⚠️ 缺 `call_id` 的 `function_call_output` 是**剔除**，不是 400（Issue IKLRSH）
+ *
+ * 与上面那条同源：客户端（Codex 桌面端）会往历史里注入**不是**工具调用回执的
+ * `function_call_output`（内置 goal 扩展的「当前目标」附加文本，只有 `id` /
+ * `name` / `namespace`，无 `call_id`）。它被每轮原样重放 ⇒ 原先的 400 让整条
+ * 会话永久不可用。故此处同样取「剔除」，判据与理由见该分支内的注释。
  */
 async function toMessages(
   input: unknown,
@@ -512,6 +521,78 @@ async function toMessages(
   const emptyAvailability = { dropped: new Set<string>(), kept: new Set<string>() }
   const callIds = typeof input === 'string' ? emptyAvailability : callIdAvailability(list as unknown[])
 
+  // ⚠️⚠️ **system/developer 消息不得插在「未配对的 tool-call」与它的结果之间**
+  // （Issue IKLRTX）。
+  //
+  // 真实形态（Codex 桌面端 26.1218 真机取证）：Codex 在 `view_image` 的工具结果
+  // 之后会注入一条 `developer` 消息（`<image_resize_notice>`，内容是「图片被缩放
+  // 到多少像素」的提示），而它**恰好落在工具调用与其结果之间**：
+  //
+  //   … → function_call → developer(notice) → function_call_output → …
+  //
+  // 本函数把 `developer` 与 `system` 归到**同一分支**、都转成 **system** 消息
+  // （见下面 `raw.role === 'system' || raw.role === 'developer'`），于是 wire 上
+  // 出现「**未配对的 tool-call → system → 它的结果**」⇒ 腾讯系上游对这种形态
+  // 直接回 **400 / 11148**（`displayMsg.zh`=「工具记录不完整，请新建任务」，
+  // 英文 `tool calls and tool results do not match`）。
+  //
+  // ⚠️ **报错文案在骗人**：那不是工具配对坏了 —— 实测同一份失败会话里
+  // `function_call` 与 `function_call_output` 数量相等、无孤儿、无重复 id。
+  //
+  // ⚠️ **判据是「有没有未配对的 tool-call 悬在前面」**，不是「夹在两个结果之间」。
+  // 真机单变量对照（buddy/kimi-k3.2-flash，502 ⇄ 200）：
+  //
+  // | 形态 | 结果 |
+  // |---|---|
+  // | `call → system → result`（system 在调用与结果之间） | **502** |
+  // | `call → result → assistant(纯文本) → system`（调用已配对） | 200 |
+  // | `call → assistant(纯文本) → system`（调用**未**配对） | **502** |
+  // | `call×2 → result → result → system`（全部配对完） | 200 |
+  // | `call → system → result`，但 system 改挂 `user` 角色 | 200 |
+  // | `call → system → result`，system 内容换成普通文本（仍是 system） | **502** |
+  //
+  // ⇒ 与那段文案无关，与 notice 的内容也无关；只与「system 落在未配对的 tool-call
+  // 之后」有关。
+  //
+  // ⇒ **修法**：把 system/developer 消息**推迟**到「当前没有未配对的 tool-call」
+  // 时才插入 ⇒ 它永远不落在调用与其结果之间。**内容一字不改**，只换位置。
+  //
+  // ⚠️ 为什么不用「改挂成 user」：那是**语义变更**（system 是指令、user 是叙述），
+  // 而位置调整不改变语义 —— 提示照样被模型读到，只是不再插在调用与结果之间。
+  //
+  // ⚠️ 为什么不用「直接丢弃」：这类提示（图片缩放说明等）对模型是有用的上下文，
+  // 丢掉会让模型误以为图片没被处理。位置调整保留了信息，只消除上游拒绝的形态。
+  //
+  // ⚠️ **Chat 路径是同族缺陷，已一并修**：`messages.ts` 的 `toGenerateOptions`
+  // 同样会产出 `assistant(tool_calls) → system → tool` 的 wire 形态（实测
+  // `[user, assistant(tool_calls c1), system S1, tool c1]` 原样保留）⇒ 两个入口
+  // 共用同一判据：system 暂存、等没有未配对的 tool-call 再插入。
+  const pendingSystemMessages: Message[] = []
+  /**
+   * 已经发出、但尚未拿到结果的 tool-call id → 尚未配对的同名调用数。
+   *
+   * ⚠️ **必须计数，不能用 Set**：两个同 id 的调用只有一个结果时，Set 一次 delete
+   * 就清空 ⇒ system 会在第二个调用仍未配对时提前插入。每次登记 +1，结果命中 −1，
+   * 减到 0 才删除（正常不重复 id 时与 Set 行为等价）。
+   */
+  const pendingToolCallIds = new Map<string, number>()
+  const addPendingToolCall = (callId: string): void => {
+    pendingToolCallIds.set(callId, (pendingToolCallIds.get(callId) ?? 0) + 1)
+  }
+  const releasePendingToolCall = (callId: string): void => {
+    const remaining = (pendingToolCallIds.get(callId) ?? 0) - 1
+    if (remaining > 0) pendingToolCallIds.set(callId, remaining)
+    else pendingToolCallIds.delete(callId)
+  }
+  const flushPendingSystemMessages = (): void => {
+    // ⚠️ 只在**没有未配对的 tool-call**时才插 ⇒ system 永远不会落进
+    // 「调用 → system → 结果」那个被上游拒绝的形态。
+    if (pendingSystemMessages.length === 0) return
+    if (pendingToolCallIds.size > 0) return
+    messages.push(...pendingSystemMessages)
+    pendingSystemMessages.length = 0
+  }
+
   for (const raw of list as unknown[]) {
     if (!isObject(raw)) throw new OpenAiGatewayError('input entries must be objects')
     const type = raw.type
@@ -533,10 +614,15 @@ async function toMessages(
       if (raw.role === 'system' || raw.role === 'developer') {
         // ⚠️ 腾讯系内容级风控的改写点之一 —— **必须与 Chat 路径同一判据**，
         // 否则同一份提示词在 `/v1/responses` 上被拦、在 `/v1/chat/completions` 上放行。
-        messages.push(createGatewayMessage('system', [{
+        //
+        // ⚠️ **这里不直接 push**：见上方 {@link pendingSystemMessages} 的说明 ——
+        // 落在未配对的 tool-call 与其结果之间会被腾讯系上游以 400/11148 拒绝
+        // （Issue IKLRTX），故先暂存、等调用配对完成后再插入。
+        pendingSystemMessages.push(createGatewayMessage('system', [{
           type: 'text',
           text: rewriteTencentContentFingerprints(textFromContent(content), provider),
         }], { kind: GATEWAY_SOURCE_KIND }))
+        flushPendingSystemMessages()
         continue
       }
       throw new OpenAiGatewayError(`unsupported message role: ${String(raw.role)}`)
@@ -572,16 +658,42 @@ async function toMessages(
         throw new OpenAiGatewayError('function_call requires call_id, name and string arguments')
       }
       pushAssistant([{ type: 'tool-call', id: callId as never, name, arguments: raw.arguments }])
+      // ⚠️ 登记为「未配对」：system/developer 消息在它配对完成之前不得插入
+      // （见上方 {@link pendingSystemMessages}，Issue IKLRTX）。
+      addPendingToolCall(callId)
       continue
     }
     if (type === 'function_call_output') {
       const callId = nonEmptyString(raw.call_id)
-      if (callId === undefined) throw new OpenAiGatewayError('function_call_output requires call_id')
+      // ⚠️⚠️ **缺 `call_id` 的结果是剔除，不是 400**（Issue IKLRSH）。
+      //
+      // 真实形态（Codex 桌面端 26.1218 实测取证）：Codex 内置的 goal 扩展会往
+      // 历史里注入一条 `function_call_output`，它只有 `id`（`fco_…`）/ `name` /
+      // `namespace`，**没有 `call_id`** —— 因为它压根不是某个模型工具调用的回执，
+      // 而是客户端自己塞进上下文的「当前目标」附加文本（Codex 侧标记为
+      // `additional_context_tool_output`）。该条目被客户端**每轮原样重放**，
+      // 网关原先直接回 400 ⇒ **整条 Codex 会话永久不可用**（报错
+      // `function_call_output requires call_id`，实测同一会话两次调用即报废）。
+      //
+      // 为什么必须取「剔除」而不是「报错」：与 {@link toMessages} 里
+      // `name: ""` 那条同一判据 —— 下游每一层（`src/sse.ts` 的
+      // `resolveToolPairing`）对这类坏数据都是「剔除并继续」，判词见该函数：
+      // 「宁可丢失一轮工具上下文，也好过整条会话死亡」。网关是最后一道防线
+      //（消费者是把历史全部回传的 Codex / Claude 系客户端，它们没法自愈）。
+      //
+      // ⚠️ **只放宽这一格，不放宽「配对完整性」**：带 `call_id` 的结果仍受
+      // {@link callIdAvailability} 约束（该 id 因坏调用失去配对才剔除），
+      // 而带 `call_id` 却**没有任何调用引用**的结果仍照常保留 —— 那是既有行为，
+      // 本次不扩权、不收紧。
+      if (callId === undefined) continue
       // ⚠️ 该结果的 id **只**因坏调用而失去配对时才剔除；同一 id 上还有可用调用
       // 时必须照常保留（否则好调用变孤儿，上游照样拒）。判据见
       // {@link callIdAvailability}。
       if (!callIds.kept.has(callId) && callIds.dropped.has(callId)) continue
       messages.push(createGatewayToolResultMessage(callId, await outputParts(raw.output, bridge, limits)))
+      // ⚠️ 该调用配对完成 ⇒ 可以插入被暂存的 system/developer 消息了。
+      releasePendingToolCall(callId)
+      flushPendingSystemMessages()
       continue
     }
     if (type === 'reasoning') {
@@ -594,6 +706,16 @@ async function toMessages(
       throw unsupported('item_reference 需要服务端保存过该 item；本网关无状态，无法解析引用')
     }
     throw unsupported(`input item type ${String(type)} is not supported`)
+  }
+  // ⚠️ 收尾：若仍有未配对的 tool-call 悬着（历史被截断的形态），被暂存的
+  // system/developer 消息就**永远等不到配对** ⇒ 必须在这里落到末尾，
+  // 否则这些提示会被整条丢掉（模型读不到图片缩放说明）。
+  // ⚠️ 这条路径下「调用 → system」仍然是上游拒绝的形态 —— 但那是**历史本身就
+  // 残缺**导致的（调用没有结果可配对），不是本 issue 要修的那一类；此处只保证
+  // **内容不丢**，形态问题由上游如实报错。
+  if (pendingSystemMessages.length > 0) {
+    messages.push(...pendingSystemMessages)
+    pendingSystemMessages.length = 0
   }
   if (messages.length === 0) throw new OpenAiGatewayError('input contains no usable message')
   return messages

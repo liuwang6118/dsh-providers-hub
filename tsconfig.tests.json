@@ -147,6 +147,8 @@
     // #234 同一套换号流程用于日常离线回归和显式授权的付费实测。
     "tests/buddy-flash-conversation.ts",
     "tests/unit/buddy-flash-conversation.spec.ts",
+    "tests/unit/trae-agent-task.spec.ts",
+    "tests/e2e/trae-agent-task-probe.e2e.spec.ts",
     "tests/e2e/buddy-flash-conversation.e2e.spec.ts",
     // ⚠️⚠️ **`model-desc-row.spec.ts` 刻意不纳入**（同 PR，另一条判据）：
     //    它 `await import('../../plugin-src/client/jet-hub.js')` —— 那是**无类型
@@ -154,5 +156,19 @@
     //    仓内同型的真渲染守卫（`jet-hub-panel-wiring.spec.ts`、`jet-hub-tdz.spec.ts`）
     //    也都不在 include 里，理由相同。要纳入必须先给 `jet-hub.js` 补 `.d.ts`，
     //    那是独立任务；在此之前它的守卫力靠「真渲染断言」而不是编译器。
-  ]
+      // issue #292：403 access_rejected 分类与快速失败的行为级守卫（替身均带显式类型，零 TS 诊断）。
+    "tests/unit/trae-access-rejected.spec.ts",
+    // issue #295：DevEco QuotaExhausted 分类 / resetAt / 写标记 + 换号 + 重取会话。
+    "tests/unit/deveco-quota-rotation.spec.ts",
+    // 千问办公（QwenWork 国内/国际）新增模块单测：替身均带显式类型，严格检查零诊断。
+    "tests/unit/qwenwork-models.spec.ts",
+    "tests/unit/qwenwork-wiring.spec.ts",
+    "tests/unit/qwenwork-maas.spec.ts",
+    "tests/unit/qwenwork-oauth.spec.ts",
+    "tests/unit/qwenwork-auth.spec.ts",
+    "tests/unit/qwenwork-credits.spec.ts",
+    "tests/unit/qwenwork-tasks.spec.ts",
+    "tests/unit/qwenwork-protocol.spec.ts",
+    "tests/unit/qwenwork-adapter.spec.ts",
+]
 }

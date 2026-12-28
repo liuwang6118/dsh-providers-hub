@@ -19,7 +19,7 @@ import {
 import { orderAfterDrop, dropPositionFromPointer } from './account-order.js';
 import { checkinCommitPlan, formatNextRunAt, needsHostRestartNotice } from './checkin-panel-logic.js';
 import { accountLimitActionState, policyBlockedHint, policyBlockedInfo } from './account-status.js';
-import { closedProviderGroupRows, providerSwitchState } from './provider-toggle.js';
+import { providerSwitchState } from './provider-toggle.js';
 // ⚠️ 冲突解法（PR !144 × origin/master × 本 fork 的 qoder 代理）：
 //    - HEAD（PR !144）：删掉了旧侧栏入口 store（那个 `sidebar-entry` 前缀的
 //      老 store 模块，上游已整块删除）的四个符号 —— 侧栏入口改由
@@ -170,17 +170,14 @@ import {
   sortModelsForPanel,
   startExpiryReprobe,
   toggleRejection,
+  useCopyFeedback,
 } from './aggregate-panel-logic.js';
 import {
   buildRailSections,
-  groupProviders,
   isPinnedProvider,
-  splitPinnedProviders,
-  nextProviderOrderAfterDrop,
   nextProviderOrderAfterGroupDrop,
   providerSwitchRows,
   providerToggleSummary,
-  sortOpenProvidersByOrder,
   summarizeProviderToggle,
 } from './provider-toggle.js';
 import {
@@ -1486,7 +1483,7 @@ function formatPackageLine(pkg, windowDays, now, imminentDays) {
  * @param windowDays - 后端 `credits.balances` 回传的「临时积分」窗口（天）。
  *   有它才显示**临时 / 长期**两桶（CodeBuddy / WorkBuddy / TRAE / LobsterAI 带）。
  */
-function CreditBalanceRow({ balance, error, loading, windowDays, imminentDays, provider, actions }) {
+function CreditBalanceRow({ balance, error, loading, windowDays, imminentDays, provider, actions, zcodeQuotaNote }) {
   /**
    * 有 `actions`（重测 / 重置 / 停用 / 删除）时，这一行是**三列**网格：
    * `标签 | 余额 | 按钮`，按钮贴最右 —— 用户报障「底部那排按钮别单独占一行」。
@@ -1500,12 +1497,18 @@ function CreditBalanceRow({ balance, error, loading, windowDays, imminentDays, p
   const all = balance?.packages || [];
   // ⚠ 单位从**包**上取（ZCode 是 token，其余是积分），标签与格式化都按它走。
   const unit = all.find(p => p && p.unit)?.unit;
-  const label = provider === 'modelscope' ? '魔粒' : unitLabel(unit);
+  const label = provider === 'modelscope' ? '魔粒' : provider === 'zcode' && !unit ? '额度' : unitLabel(unit);
   if (loading) {
     return React.createElement('div', rowProps,
       React.createElement('dt', null, label),
       React.createElement('dd', { 'data-tone': 'muted' }, '读取中…'),
       // 读取中也要挂按钮：否则按钮会在读数到达的那一瞬从右侧跳出来。
+      actions === undefined ? null : actions);
+  }
+  if (provider === 'zcode' && !balance && !error && zcodeQuotaNote) {
+    return React.createElement('div', rowProps,
+      React.createElement('dt', null, label),
+      React.createElement('dd', { 'data-tone': 'muted' }, zcodeQuotaNote),
       actions === undefined ? null : actions);
   }
   if (error || !balance) {
@@ -2435,6 +2438,7 @@ function AccountCard({ account, index, order, provider, onToggle, onDelete, onRe
         ? React.createElement(CreditBalanceRow, {
             balance: credits?.balance ?? null,
             error: credits?.error,
+            zcodeQuotaNote: credits?.extra?.zcodeQuotaNote,
             loading: creditsLoading,
             // 「临时 / 长期」分桶的窗口天数（buddy 系 + TRAE + LobsterAI 有值）。
             windowDays,
@@ -3273,172 +3277,6 @@ function StatusDot({ ok, title }) {
  * - **请求记录**（`cline.requestLog`）：失败以 RPC 错误抛出（本地流水不会
  *   部分失败），故 catch 后显示原因并保留空表。
  */
-/**
- * MiniMax 国际站「绕过分流」设置弹窗（Gitee issue IKMEVG，2026-10-17）。
- *
- * ## 它解决什么
- *
- * `agent.minimax.io`（国际站数据面）会按**出口 IP 所在国家**把中国大陆来源
- * `307` 重定向到 `agent.minimaxi.com`（中国站）。于是大陆网络下：
- *
- * - 国际站账号的**签到 / 积分**请求被导到中国站 ⇒ 中国站不认国际站 token
- *   ⇒ `401 {"error":"invalid access token"}` ⇒ 面板显示「余额查询失败」；
- * - 同一现象也发生在**推理**上（模型「连接测试失败」）。
- *
- * ⇒ 用户看到的是「授权不成功」，实际凭据完全正常，只是**地理位置被分流**。
- *
- * ## 本弹窗给什么
- *
- * 一个输入框填**海外 IP**（如 `8.8.8.8`），后端会把它作为
- * `X-Forwarded-For` 附到国际站请求上，让上游判定为海外来源。
- *
- * ## ⚠️ 三条刻意的产品取舍
- *
- * 1. **默认不填**（空串 = 不附头）。附 `X-Forwarded-For` 本质是**声明一个并非
- *    本机的来源 IP**；上游那条规则是区域路由策略（账单/合规都基于它），
- *    默认伪造来源不该是产品的默认行为。
- * 2. **文案里先给「代理」这条更正当的路**。改出口 IP 是真话；
- *    伪造头是应急手段。文案不藏这一点。
- * 3. **保存后回读后端归一值**：非法输入（主机名 / 逗号链 / 含换行）会被后端
- *    归一成空，UI 立刻显示「未设置」—— 静默保存一个坏值是最糟的形态。
- */
-function MinimaxXffPanel({ rpcCall, value, onSaved, onClose }) {
-  const mounted = React.useRef(true);
-  React.useEffect(() => () => { mounted.current = false; }, []);
-
-  const [draft, setDraft] = React.useState(value ?? '');
-  const [busy, setBusy] = React.useState(false);
-  const [notice, setNotice] = React.useState(null); // { kind: 'ok' | 'bad', text }
-
-  /**
-   * 保存：后端会校验 + 归一，回传**实际生效值**。
-   *
-   * ⚠️ 不能用 `draft` 直接当生效值显示：用户可能填了 `my.proxy.example`，
-   * 后端归一成空串（只接受 IP 字面量）。那时必须让用户**当场看见**没生效。
-   *
-   * @param override 显式要保存的值（「清除设置」按钮传空串）。
-   *   ⚠️ 存在理由是**避开 React 状态异步**：`setDraft('')` 之后立刻读 `draft`
-   *   仍是旧值，只靠状态会让「清除」把旧值又存回去。
-   */
-  const save = async (override) => {
-    const payloadValue = typeof override === 'string' ? override : draft
-    setBusy(true);
-    setNotice(null);
-    try {
-      const res = await rpcCall('minimax.setXff', { xff: payloadValue });
-      if (!mounted.current) return;
-      const next = typeof res?.xff === 'string' ? res.xff : '';
-      setDraft(next);
-      onSaved(next);
-      setNotice(next === ''
-        ? { kind: 'ok', text: '已清除：后续请求不附 X-Forwarded-For（将按真实出口 IP 分流）。' }
-        : { kind: 'ok', text: `已保存并生效：${next}` });
-    } catch (caught) {
-      if (!mounted.current) return;
-      // ⚠️ 后端对非法值返回 `bad-request`（含原因），**原样显示** —— 那句原因
-      //    （「只接受 IPv4 / IPv6 字面量」）就是用户唯一能自救的线索。
-      //
-      // ⚠️⚠️ **必须把 draft 回滚到后端真值 `value`**（真实缺陷，2026-10-17 审计打穿）：
-      //    后端现在是「非法即不写」，故 `value` 仍是**上次成功保存的值**。
-      //    若不回滚，「清除设置」失败（或任何保存失败）后输入框停在空/错的值，
-      //    而实际生效值没变 ⇒ 用户看到界面与真实状态不一致，
-      //    正是这次修复要消灭的那个症状（从「不清后端」缩小到「失败分支不清 UI」）。
-      setDraft(value ?? '');
-      setNotice({
-        kind: 'bad',
-        text: (caught instanceof Error ? caught.message : String(caught))
-          + `（当前生效值未改动：${value === '' ? '未设置' : value}）`,
-      });
-    } finally {
-      if (mounted.current) setBusy(false);
-    }
-  };
-
-  return React.createElement('div', {
-    className: 'dim-jh-modalOverlay',
-    onClick: (event) => { if (event.target === event.currentTarget) onClose(); },
-  },
-  React.createElement('div', {
-    className: 'dim-jh-modal',
-    role: 'dialog',
-    'aria-modal': 'true',
-    'aria-label': 'MiniMax 国际站分流设置',
-  },
-  React.createElement('div', { className: 'dim-jh-modalHead' },
-    React.createElement('div', { className: 'dim-jh-modalTitle' },
-      React.createElement('strong', null, 'MiniMax 国际站分流设置')),
-    React.createElement('div', { className: 'dim-jh-modelPanelActions' },
-      React.createElement('button', {
-        className: 'dim-jh-btn',
-        onClick: onClose,
-      }, '关闭'))),
-  React.createElement('div', { className: 'dim-jh-modalBody' },
-    // ── 原因说明 ──
-    React.createElement('div', { className: 'dim-jh-hint' },
-      'MiniMax 国际站的服务器按**出口 IP 所在国家**分流：中国大陆 IP 会被'
-      + '重定向到中国站，从而出现「余额查询失败」「模型不可用」，'
-      + '而凭据本身是好的。'),
-    // ── 两条出路（先给更正当的那条）──
-    React.createElement('div', { className: 'dim-jh-hint' },
-      '① 推荐：用代理把出口 IP 改到海外（此时无需本设置）；'
-      + '② 应急：在下面填一个海外 IP，让请求被判为海外来源。'),
-    // ── 输入 ──
-    React.createElement('div', { className: 'dim-jh-field' },
-      React.createElement('label', { className: 'dim-jh-fieldLabel', htmlFor: 'dim-jh-minimax-xff' },
-        'X-Forwarded-For（留空 = 不伪造来源）'),
-      React.createElement('input', {
-        id: 'dim-jh-minimax-xff',
-        className: 'dim-jh-input',
-        type: 'text',
-        value: draft,
-        spellCheck: false,
-        autoComplete: 'off',
-        placeholder: '例如 8.8.8.8（只接受 IPv4 / IPv6）',
-        disabled: busy,
-        onChange: (event) => setDraft(event.target.value),
-        onKeyDown: (event) => { if (event.key === 'Enter' && !busy) void save(); },
-      })),
-    // ── 结果 / 错误 ──
-    notice !== null
-      ? React.createElement('div', {
-          className: 'dim-jh-hint',
-          style: notice.kind === 'bad' ? { color: 'var(--dim-danger, #e5534b)' } : undefined,
-        }, notice.text)
-      : null,
-    // ── 风险说明（必须显式写出来）──
-    React.createElement('div', { className: 'dim-jh-hint' },
-      '⚠️ 该值是**声明一个并非本机的来源 IP**，仅在应急时使用；'
-      + '上游若改为不信任该头，本设置会失效（届时仍会如实报错，不会假装成功）。'),
-    // ── 操作 ──
-    React.createElement('div', { className: 'dim-jh-modalActions' },
-      React.createElement('button', {
-        className: 'dim-jh-btn',
-        'data-kind': 'primary',
-        disabled: busy,
-        onClick: () => void save(),
-      }, busy ? '保存中…' : '保存'),
-      /**
-       * ⚠️ 「清除设置」**必须真的落盘**，不能只清输入框。
-       *
-       * 初版写的是 `onClick: () => setDraft('')` —— 只改了本地草稿，
-       * 后端仍是旧值。用户点完看到输入框空了，会以为已经关掉绕过分流，
-       * 而实际请求**仍在带 XFF**（症状：他以为改回了正常行为，其实没有）。
-       * ⇒ 这里直接调后端清空并回读，语义与「保存空值」完全一致。
-       */
-      React.createElement('button', {
-        className: 'dim-jh-btn',
-        disabled: busy || (draft === '' && value === ''),
-        /**
-         * ⚠️ **不要在这里 `setDraft('')`**（2026-10-17 审计指出的细节）：
-         * `save('')` 成功后会回读 `next` 并 `setDraft(next)`；失败时 catch 会把
-         * draft 回滚到真值 `value`。若这里先清空，一旦失败就会出现
-         * 「输入框空、实际仍带 XFF」的不一致。
-         */
-        onClick: () => { void save(''); },
-      }, '清除设置'),
-    ))));
-}
-
 function ClineQuotaPanel({ rpcCall, onClose }) {
   const mounted = React.useRef(true);
   React.useEffect(() => () => { mounted.current = false; }, []);
@@ -4520,9 +4358,9 @@ function TokenLedgerPanel({ rpcCall, onClose, chrome = 'modal' }) {
         className: 'dim-jh-btn dim-jh-ledgerExport', onClick: exportEntries,
         disabled: visibleEntries.length === 0, title: '导出当前筛选后的请求明细 CSV',
       }, '导出明细'));
-    if (visibleEntries.length === 0) return React.createElement('div', { key: 'entries' }, toolbar,
+    if (visibleEntries.length === 0) return React.createElement('div', { key: 'entries', className: 'dim-jh-ledgerSection dim-jh-ledgerEntriesSection' }, toolbar,
       React.createElement('div', { className: 'dim-jh-empty' }, '没有符合当前筛选条件的请求。'));
-    return React.createElement('div', { key: 'entries' }, toolbar,
+    return React.createElement('div', { key: 'entries', className: 'dim-jh-ledgerSection dim-jh-ledgerEntriesSection' }, toolbar,
       // ⚠️ 明细表包在**滚动容器**里：9 列是固定像素宽（合计约 912px），
       //    窄屏放不下时横向滚动而不是压缩各列 —— 压缩会把 9 列一起挤变形
       //    （数字列对不齐、模型名断成三行），比横向滚动更糟。
@@ -4826,7 +4664,6 @@ function TokenLedgerPanel({ rpcCall, onClose, chrome = 'modal' }) {
           }, phase === 'loading' ? '读取中…' : '刷新'),
           React.createElement('button', {
             className: 'dim-jh-btn',
-            'data-kind': 'primary',
             onClick: onClose,
           }, '完成'))),
       React.createElement('p', {
@@ -5369,6 +5206,9 @@ function ProviderPanel({
   const [autoclawMode, setAutoclawMode] = React.useState(
     provider === 'autoclawintl' ? 'zai' : 'local',
   );
+  // 千问办公登录方式：web（网页授权，宿主开系统浏览器）/ local（导入桌面端）/ pat（个人令牌）。
+  const [qwenworkMode, setQwenworkMode] = React.useState('web');
+  const [qwenworkPat, setQwenworkPat] = React.useState('');
   /**
    * ★ 弹窗是否开着（`false` = 关着）。
    *
@@ -5762,6 +5602,7 @@ function ProviderPanel({
   //    这是「autoclaw 系按 id 逐个判」的**第 4 次复发**（RPC 分支 / refName /
   //    new-account 载荷 / 这里），每次症状都不同且都不报错。
   const autoclawDialog = provider === 'autoclaw' || provider === 'autoclawintl';
+  const qwenworkDialog = provider === 'qwenwork' || provider === 'qwenworkintl';
   /**
    * 国际版**没有可用的短信登录**（2026-10-20 审计 P1）。
    *
@@ -6215,28 +6056,6 @@ function ProviderPanel({
     return () => { alive = false; };
   }, [canLockPermanent, provider]);
 
-  /**
-   * 读取 MiniMax 国际站的 `X-Forwarded-For` 设置（issue IKMEVG）。
-   *
-   * ⚠️ **只在 `minimaxintl` 面板读**：其它 provider 的后端分支没有这个能力，
-   * 无条件请求会在控制台留下必然失败的报错（与积分能力矩阵同一教训）。
-   */
-  React.useEffect(() => {
-    if (provider !== 'minimaxintl') return undefined;
-    let alive = true;
-    void (async () => {
-      try {
-        const res = await rpcCall('minimax.getXff', {});
-        if (!alive) return;
-        setMinimaxXff(typeof res?.xff === 'string' ? res.xff : '');
-      } catch (caught) {
-        // 读失败不阻塞面板：保持空串（= 不附头，与后端缺省一致）。
-        console.error('[jet-hub] load minimax xff failed:', caught);
-      }
-    })();
-    return () => { alive = false; };
-  }, [provider]);
-
   /** 切换锁定状态（持久化）。 */
   const togglePermanentLock = async () => {
     if (!canLockPermanent) return;
@@ -6338,15 +6157,6 @@ function ProviderPanel({
    * ⚠️ 关闭即卸载 ⇒ 每次打开重新读一次当前值（不缓存，与后端「每次现读」一致）。
    */
   const [showWindowModal, setShowWindowModal] = React.useState(false);
-  /**
-   * MiniMax 国际站绕地理分流用的 `X-Forwarded-For`（issue IKMEVG）。
-   *
-   * ⚠️ 只有 `minimaxintl` 面板读它。空串 = 未设置（不附头）。
-   * ⚠️ 挂载时读一次即可：它是**面板级配置**，不会因账号变化而变化；
-   *    但保存后会立即用后端回传的归一值刷新（非法输入会被归一成空）。
-   */
-  const [minimaxXff, setMinimaxXff] = React.useState('');
-  const [showMinimaxXff, setShowMinimaxXff] = React.useState(false);
 
   /**
    * 一键领取当前 provider 下全部已启用账号的每日签到积分。
@@ -7152,7 +6962,7 @@ function ProviderPanel({
         return;
       }
       await loadAccounts();
-      setProbeNotice({ tone: 'ok', text: `已从本机浏览器导入${provider === 'magicrewintl' ? 'MagiCrew 国际版' : '超级麦吉'}账号。`, details: [] });
+      setProbeNotice({ tone: 'ok', text: `已从本机浏览器导入${provider === 'magicrewintl' ? 'MagiCrew (国际版)' : '超级麦吉'}账号。`, details: [] });
     } catch (caught) {
       // ⚠️ 错误**留在弹窗内**（同 submitOpencodeEntry）：把整个账号列表切成
       //    错误态会让用户刚看的说明与失败原因一起消失，只能刷新重试。
@@ -7433,9 +7243,13 @@ function ProviderPanel({
       //   （`buildCreateAccountPayload` 内部分支），
       //   其余 provider 的载荷与接入预选弹窗前**逐字节相同**。
       const res = await rpcCall('account.create',
-        // ⚠ 两个 provider 各占一个位置参数（astudio 第 4 位、autoclaw 第 5 位），
-        //    不可合并成一个 —— 载荷字段不同，合并会静默串台（见 new-account.js）。
-        buildCreateAccountPayload(provider, zcodeProvider, accioRegion, astudioLoginMethod, autoclawMode));
+        // ⚠ 各 provider 的专属参数各占独立位置参数，不可合并 —— 载荷字段不同，合并会静默串台。
+        buildCreateAccountPayload(provider, zcodeProvider, accioRegion, astudioLoginMethod, autoclawMode, qwenworkMode, qwenworkPat));
+      // 千问办公弹窗无论成败都已关闭，重置本次选择避免下次打开残留。
+      if (qwenworkDialog) {
+        setQwenworkMode('web');
+        setQwenworkPat('');
+      }
       accountId = res.accountId;
       loginUrl = res.loginUrl;
       console.log('[jet-hub] account.create ok, provider =', provider, ', accountId =', accountId);
@@ -7530,7 +7344,20 @@ function ProviderPanel({
          *   **一个都不改**（`codearts-incognito-login` / `minimax-forced-login` /
          *   `login-link-copy` 三条既有守卫都锚着它们）。
          */
-        if (!loginAutoOpenEnabled()) {
+        // ⚠️ 千问办公 web 模式由宿主后端直接打开系统浏览器（startQwenworkLoginFlow
+        //    默认调 openQwenworkBrowser）。前端这里绝不能再 window.open 一次（否则双开窗）；
+        //    改为展示「已打开浏览器 + 可点击重开授权页」兜底链接，并照常走下方轮询。
+        if (qwenworkDialog) {
+          setLoginUrlForManual(loginUrl);
+          setLoginManualMode(false);
+          setLoginLinkCopied(null);
+          skipClientOpen = true;
+          setProbeNotice({
+            tone: 'ok',
+            text: '已为你打开浏览器授权页；若未自动打开或窗口被拦截，可点下方链接重开授权页。',
+            details: [],
+          });
+        } else if (!loginAutoOpenEnabled()) {
           const manualUrl = typeof res.forcedLoginUrl === 'string' && res.forcedLoginUrl.length > 0
             ? res.forcedLoginUrl
             : loginUrl;
@@ -8346,6 +8173,10 @@ function ProviderPanel({
         },
       },
       React.createElement('span', { className: 'dim-jh-providerSwitchThumb' }))),
+      provider === 'minimaxintl'
+        ? React.createElement('div', { className: 'dim-jh-probeNotice' },
+            'MiniMax Code (国际版) 按出口 IP 所在国家/地区分流：出口 IP 被判成中国区（内网或无法解析的地址同样会被判成中国区）时，请求会被重定向到中国站，导致「余额查询失败」「模型不可用」（凭据本身正常）。请通过「渠道代理」、账号卡片「代理」或「设置 → 网络与代理」将出口切换至海外 IP。')
+        : null,
       // ⚠️ 2026-10-26 用户要求「信息应该在按钮行上方行，而不是下方行」：
       //    面板级状态提示（探测结果 / 锁定状态 / 领取结果 / 新手任务 / 登录链接 /
       //    补偿卡片）此前是 section 的直接子节点，排在 panelHead **之后** ⇒
@@ -8838,7 +8669,6 @@ function ProviderPanel({
         //    「将刷新积分按钮移动到新建账号右边」）。改前它在「一键领取积分」左侧，
         //    与「新建账号」隔了两个按钮 —— 两者同属「让本页数据变新」的动作，
         //    挨在一起比夹在领取/重测中间更顺手。
-        //    ⚠️ 它必须仍在 minimaxintl 的「国际站分流设置」之前：那个是排障入口。
         canLoadCredits
           // ⚠️ **只显示刷新图标**（用户 2026-10-26 要求「将刷新积分按钮改为图标」）。
           //    与「删除」那枚图标按钮同一套约束：
@@ -8874,31 +8704,6 @@ function ProviderPanel({
             React.createElement('path', { d: 'M21 12a9 9 0 1 1-3.2-6.9' }),
             React.createElement('path', { d: 'M21 3v5h-5' })))
           : null,
-        /**
-         * ⚠️ **只给 MiniMax 国际版**（issue IKMEVG）：它的数据面
-         * `agent.minimax.io` 按**出口 IP 国别**把中国大陆来源 307 到中国站，
-         * 于是大陆网络下国际站账号永远拿不到数据面（与 token 有效性无关）。
-         * 这里给一个入口让用户填海外 IP 绕开该分流。
-         *
-         * ⚠️ 其它 provider 一律不渲染（多一个永远无效的按钮只会让用户困惑）。
-         *
-         * ⚠️ **位置必须在「+ 新建账号」之后**（2026-10-17 用户要求
-         * 「minimax国际版的新建账号放在国际站分流之前」）：新建账号是**主操作**，
-         * 分流设置是**排障用的次要入口** —— 次要项排在主操作前面会让用户
-         * 先看到「分流设置」而不是「怎么加账号」。
-         */
-        provider === 'minimaxintl'
-          ? React.createElement('button', {
-              className: 'dim-jh-btn',
-              'data-kind': minimaxXff !== '' ? 'primary' : undefined,
-              title: 'MiniMax 国际站的服务器会按**出口 IP 所在国家**决定把你路由到哪个站：'
-                + '中国大陆 IP 会被 307 重定向到中国站，表现为「余额查询失败 / 模型不可用」。'
-                + '\n\n在此填写一个**海外 IP**（如 8.8.8.8）即可让请求被判为海外来源、留在国际站。'
-                + '\n留空 = 不伪造来源（推荐先用代理改变出口 IP，那是更正当的方式）。'
-                + `\n\n当前：${minimaxXff === '' ? '未设置' : minimaxXff}`,
-              onClick: () => setShowMinimaxXff(true),
-            }, minimaxXff !== '' ? '国际站分流：已绕过' : '国际站分流设置')
-          : null,
         // ⚠️ 「供应商开关」**不在这里** —— 它在标题行（见 panelHead 开头那段
         //    注释）。2026-11-06 用户明确「是上面一行，图标，不是文字」，
         //    第一版做在按钮组里被否掉了。别再加回来。
@@ -8923,7 +8728,7 @@ function ProviderPanel({
           'div',
             {
               className: 'dim-jh-zcDialogMask',
-              onClick: () => setPendingLogin(undefined),
+              onClick: () => { setPendingLogin(undefined); setQwenworkMode('web'); setQwenworkPat(''); },
             },
             React.createElement('div', {
               className: 'dim-jh-zcDialog',
@@ -8934,10 +8739,13 @@ function ProviderPanel({
                 //   各问各的东西：渠道 / 区域 / AStudio 登录方式 / AutoClaw 登录方式。
                 astudioDialog ? '添加 AStudio 账号'
                   : autoclawDialog ? '添加 AutoClaw 账号'
+                    : qwenworkDialog ? '添加千问办公账号'
                     : (accioDialog ? '添加 Accio 账号' : '添加 ZCode 账号')),
               React.createElement('p', { className: 'dim-jh-zcDialogHint' },
                 astudioDialog
                   ? '支持导入本机桌面端已登录会话，或在浏览器中打开三合一登录页（支持手机短信/账号密码/微信扫码）。'
+                  : qwenworkDialog
+                    ? '网页授权会打开系统浏览器完成登录；也可导入本机千问办公桌面端已登录凭据，或粘贴个人令牌 PAT。'
                   : autoclawDialog
                     ? (autoclawZaiAvailable
                         ? '请选择登录方式：可直接读取本机已安装并登录的桌面端凭据，或使用 Z.ai 账号在浏览器中授权登录。'
@@ -8946,13 +8754,14 @@ function ProviderPanel({
                         ? 'Accio 的登录页按区域分域名，且区域由服务端按账号下发 —— 登录前'
                           + '无法自动判断。请选择该账号所属的区域，否则会打开打不开的登录页。'
                         : '选择登录渠道后才会打开对应的认证页面。两个渠道的授权页与凭据各自独立，')),
-              (accioDialog || astudioDialog || autoclawDialog)
+              (accioDialog || astudioDialog || autoclawDialog || qwenworkDialog)
                 ? null
                 : React.createElement('p', { className: 'dim-jh-zcDialogHint' },
                     '可用 z.ai（国际）登录另一个账号。'),
               React.createElement('label', { className: 'dim-jh-zcProvider' },
                 astudioDialog ? '登录方式'
-                  : autoclawDialog ? '登录方式' : (accioDialog ? '登录区域' : '登录渠道'),
+                  : autoclawDialog ? '登录方式'
+                  : qwenworkDialog ? '登录方式' : (accioDialog ? '登录区域' : '登录渠道'),
                 // ⚠️⚠️ **原生 `<select>` 已整体删除**（2026-10-17 审计 P2 修复，
                 //    本次合并 astudio 侧时一并采纳 —— astudio 侧原本还留着第四个死 select）。
                 //   原先此处有**四个**各自带 `style:{display:'none'}` 的 `<select>`
@@ -9098,6 +8907,63 @@ function ProviderPanel({
                             )
                           );
                         })
+                  : (qwenworkDialog
+                      ? [
+                          { value: 'web', label: '🌐 网页授权登录 (web)', desc: '自动打开系统浏览器完成千问办公授权登录' },
+                          { value: 'local', label: '💻 导入本机千问办公桌面端登录态 (local)', desc: '读取本机已登录的千问办公桌面端凭据（auth-v2.dat）' },
+                          { value: 'pat', label: '🔑 个人令牌 PAT (pat)', desc: '粘贴千问办公个人访问令牌（PAT）兑换登录凭据' },
+                       ].map((opt) => {
+                         const active = qwenworkMode === opt.value;
+                         return React.createElement('div', {
+                           key: opt.value,
+                           onClick: () => setQwenworkMode(opt.value),
+                           style: {
+                             display: 'flex',
+                             alignItems: 'center',
+                             gap: '10px',
+                             padding: '10px 14px',
+                             borderRadius: '6px',
+                             border: active
+                               ? '1.5px solid var(--dsw-alias-primary, #0284c7)'
+                               : '1px solid var(--dsw-alias-border-l3, rgba(128,128,128,0.25))',
+                             background: active
+                               ? 'var(--dsw-alias-primary-tint, rgba(2, 132, 199, 0.1))'
+                               : 'var(--dsw-alias-bg-layer-2, transparent)',
+                             cursor: 'pointer',
+                             transition: 'all 0.15s ease',
+                             userSelect: 'none',
+                           },
+                         },
+                           React.createElement('div', {
+                             style: {
+                               width: '14px',
+                               height: '14px',
+                               borderRadius: '50%',
+                               border: active
+                                 ? '4px solid var(--dsw-alias-primary, #0284c7)'
+                                 : '1.5px solid var(--dsw-alias-border-l2, #8b949e)',
+                               boxSizing: 'border-box',
+                               flexShrink: 0,
+                             },
+                           }),
+                           React.createElement('div', { style: { display: 'flex', flexDirection: 'column' } },
+                             React.createElement('span', {
+                               style: {
+                                 fontSize: '13px',
+                                 fontWeight: active ? 600 : 400,
+                                 color: 'var(--dsw-alias-label-primary, inherit)',
+                               },
+                             }, opt.label),
+                             React.createElement('span', {
+                               style: {
+                                 fontSize: '11px',
+                                 color: 'var(--dsw-alias-label-tertiary, #888)',
+                                 marginTop: '2px',
+                               },
+                             }, opt.desc)
+                           )
+                         );
+                       })
                   : (autoclawDialog
                       ? [
                           { value: 'local', label: '⚡ 一键导入本机桌面端凭据', desc: '需已在 AutoClaw 桌面端登录，自动秒级解密' },
@@ -9220,25 +9086,47 @@ function ProviderPanel({
                               }, opt.desc)
                             )
                           );
-                        }))))),
+                        })))))),
+              qwenworkDialog && qwenworkMode === 'pat'
+                ? React.createElement('div', { style: { margin: '0 0 12px' } },
+                    React.createElement('input', {
+                      type: 'password',
+                      value: qwenworkPat,
+                      placeholder: '粘贴千问办公个人令牌（PAT）',
+                      autoComplete: 'off',
+                      onChange: (e) => setQwenworkPat(e.target.value),
+                      style: {
+                        width: '100%',
+                        padding: '8px 10px',
+                        borderRadius: '6px',
+                        border: '1px solid var(--dsw-alias-border-l2, #d0d7de)',
+                        background: 'var(--dsw-alias-bg-layer-1, transparent)',
+                        color: 'var(--dsw-alias-label-primary, inherit)',
+                        boxSizing: 'border-box',
+                      },
+                    }))
+                : null,
               React.createElement('div', { className: 'dim-jh-zcDialogActions' },
                 React.createElement('button', {
                   className: 'dim-jh-btn',
-                  onClick: () => setPendingLogin(undefined),
+                  onClick: () => { setPendingLogin(undefined); setQwenworkMode('web'); setQwenworkPat(''); },
                 }, '取消'),
                 React.createElement('button', {
                   className: 'dim-jh-btn',
                   'data-kind': 'primary',
+                  disabled: qwenworkDialog && qwenworkMode === 'pat' && qwenworkPat.trim() === '',
                   onClick: () => {
                     setPendingLogin(undefined)
                     void createAccount()
                   },
-                // ⚠ 两家（astudio / autoclaw）都在「本机导入」档时改成导入语义文案，
-                //    其余档都是打开认证页。两个 provider 各判各的，不可合并。
+                // ⚠ 各 provider 在「本机导入」或「PAT」档时给出对应按钮文案。
                 },
-                (astudioDialog && astudioLoginMethod === 'local') || (autoclawDialog && autoclawMode === 'local')
-                  ? '确定并导入本地账号'
-                  : '确定并打开认证页'))),
+                qwenworkDialog
+                  ? (qwenworkMode === 'local' ? '确定并导入本地账号'
+                    : qwenworkMode === 'pat' ? '确定并验证个人令牌' : '确定并打开认证页')
+                  : (astudioDialog && astudioLoginMethod === 'local') || (autoclawDialog && autoclawMode === 'local')
+                    ? '确定并导入本地账号'
+                    : '确定并打开认证页'))),
         ))),
     // ⚠️ 上面三个右括号缺一不可（2026-10-26 修）：第一个关 zcDialogMask、
     //    第二个关 .dim-jh-headerActions、**第三个关 .dim-jh-panelHead**。
@@ -9370,8 +9258,7 @@ function ProviderPanel({
                   : {}),
                 // ⚠️ **MiniMax 国际站也要「代理」按钮**：`agent.minimax.io` 按出口
                 // IP 国别分流，大陆来源会被 307 到中国站 ⇒ 与「凭据失效」同形的
-                // 401。给它配一个海外出口是根治手段（既有的 X-Forwarded-For
-                // 只是声明来源 IP，上游不认即失效）。
+                // 401。给它配一个海外出口是根治手段。
                 // ⚠️ 同样**刻意分成独立回调**：它读的是 `minimaxIntlProxy` 字段、
                 // 调 `minimaxintl.*` 端点，与上面两家共用会互相清掉配置。
                 ...(provider === 'minimaxintl'
@@ -9455,15 +9342,6 @@ function ProviderPanel({
       ? React.createElement(ClineQuotaPanel, {
           rpcCall,
           onClose: () => setShowQuota(false),
-        })
-      : null,
-    // MiniMax 国际站分流设置弹窗（issue IKMEVG）：覆盖层，独立 state。
-    showMinimaxXff
-      ? React.createElement(MinimaxXffPanel, {
-          rpcCall,
-          value: minimaxXff,
-          onSaved: (next) => setMinimaxXff(next),
-          onClose: () => setShowMinimaxXff(false),
         })
       : null,
     /**
@@ -9803,7 +9681,8 @@ function MagicrewImportModal({ provider, error, busy, onSubmit, onBrowse, onClos
       React.createElement('div', { className: 'dim-jh-modalActions' },
         React.createElement('button', {
           type: 'button',
-          className: 'dim-jh-btn dim-jh-btnPrimary',
+          className: 'dim-jh-btn',
+          'data-kind': 'primary',
           disabled: !!busy,
           onClick: () => { if (onSubmit) onSubmit(); },
         }, busy ? '处理中…' : '导入'),
@@ -9865,7 +9744,8 @@ function BaizhiLoginModal({ error, busy, onBrowse, onManual, onClose }) {
       React.createElement('div', { className: 'dim-jh-modalActions' },
         React.createElement('button', {
           type: 'button',
-          className: 'dim-jh-btn dim-jh-btnPrimary',
+          className: 'dim-jh-btn',
+          'data-kind': 'primary',
           disabled: !!busy,
           onClick: () => {
             if (onBrowse) onBrowse();
@@ -9892,7 +9772,7 @@ function BaizhiLoginModal({ error, busy, onBrowse, onManual, onClose }) {
   );
 }
 function MonkeycodeLoginModal({ provider, error, busy, onBrowse, onManual, onClose }) {
-  const siteName = provider === 'monkeycodeintl' ? 'MonkeyCode 国际站' : 'MonkeyCode';
+  const siteName = provider === 'monkeycodeintl' ? 'MonkeyCode (国际版)' : 'MonkeyCode';
   return React.createElement('div', {
       className: 'dim-jh-modalOverlay',
       onClick: (e) => {
@@ -9922,7 +9802,8 @@ function MonkeycodeLoginModal({ provider, error, busy, onBrowse, onManual, onClo
       React.createElement('div', { className: 'dim-jh-modalActions' },
         React.createElement('button', {
           type: 'button',
-          className: 'dim-jh-btn dim-jh-btnPrimary',
+          className: 'dim-jh-btn',
+          'data-kind': 'primary',
           disabled: !!busy,
           onClick: () => {
             if (onBrowse) onBrowse();
@@ -10565,9 +10446,7 @@ function providerRowSummary(row) {
  *   ⚠️ 2026-10-06 曾规定「关闭组恒按声明顺序沉底」，该口径已于 2026-10-26
  *   （`47f2dfc7`）被「已关闭的供应商也应该支持调整顺序」覆盖 —— 弹窗两组都按
  *   `order` 排，`order` 为空时才回落到声明顺序；
- *   ⚠️ 左侧 rail 的已关闭组**默认仍是声明序**：那边受 opt-in 开关
- *   `closedProviderFollowsOrder`（缺省 false，2026-12-09）控制，打开后才与
- *   本弹窗同口径（见 `closedProviderGroupRows`）；
+ *   弹窗拖动只改变弹窗内的顺序。侧栏始终按显示名排列。
  * - ESC 与点遮罩关闭。
  *
  * ⚠️ 行容器是 `<label>` 且**内部只能有这 1 个 checkbox** —— 与 `ModelToggle` 同一条
@@ -10735,7 +10614,7 @@ function ProviderSwitchPanel({ providers, statuses, statusFailed, busyIds, onTog
     : React.createElement('p', { className: 'dim-jh-modalHint' },
         '关闭一个供应商 = 关闭它的全部模型（从对话框的模型选择里移除）并停用它的全部账号；'
         + '打开则恢复。关闭前会再确认一次。没有可关闭模型的供应商会被禁用（服务端也会拒绝）。'
-        + '拖动可自定义顺序（顺序只保存在本机）；已打开与已关闭各自排序，组间先后不变。'),
+        + '拖动可调整此弹窗内的顺序。侧栏始终按名称 A–Z 排列。'),
   // ⚠️ 供应商相关的提示必须在**这里**（弹窗内）显示，不能只挂在页面层：
   // 拖拽与开关切换都发生在弹窗打开期间，而弹窗遮罩是 fixed + z-index 3000，
   // 页面层的 notice 会被它整个盖住 —— 用户只会看到「操作没生效，却什么提示都没有」。
@@ -11530,7 +11409,6 @@ function GatewayPanel({ status, busy, notice, onToggle, onToggleAllowLan, onRelo
       }, '刷新'),
       React.createElement('button', {
         className: 'dim-jh-btn',
-        'data-kind': 'primary',
         onClick: onClose,
       }, '完成'))),
   React.createElement('div', { className: 'dim-jh-modalBody' },
@@ -11931,6 +11809,7 @@ const AGG_WIRED_CHANNEL_IDS = [
   'today', 'todayintl',
   'doubao',
   'raccoon', 'deveco',
+  'qwenwork', 'qwenworkintl',
 ];
 
 /**
@@ -12325,6 +12204,10 @@ function AggregatePanel({ rpcCall, providerStatuses, providerBusy, onToggleProvi
   /** 拖动中的源键（跨 dragover 传递；只在组件内用，不进 state）。 */
   const sortedModels = React.useMemo(() => sortModelsForPanel(models ?? []), [models]);
   const [dropTarget, setDropTarget] = React.useState(null);
+  // 复制反馈（1500ms 复位 / 连点清旧 timer / 卸载清理 / 失败清状态 / 竞态）抽在
+  // `aggregate-panel-logic.js`，这里只做接线；复用 `copyToClipboard` 的三层降级
+  // （clipboard → legacyCopy → 全屏手动复制面板），**不传 silent** —— 要第三层。
+  const { copiedId, copy: copyModelId } = useCopyFeedback(React, { copy: copyToClipboard, setNotice });
   const cards = React.useRef(new Map());
   const locate = id => {
     setSearchQuery('');
@@ -12614,12 +12497,20 @@ function AggregatePanel({ rpcCall, providerStatuses, providerBusy, onToggleProvi
         onClick: () => setExpanded(prev => ({ ...prev, [id]: !open })),
       },
       React.createElement('span', { className: 'dim-jh-aggModelName' },
-        model.name || id, model.hasCustomName && model.name !== id && React.createElement('small', null, ' · ' + id)),
+        model.name || id, model.name && model.name !== id && React.createElement('small', null, ' · ' + id)),
       badge && React.createElement('span', {
         className: 'dim-jh-aliasPill', title: empty
           ? '尚未添加渠道候选，暂不对外暴露；拖入或添加候选后自动生效' : 'aggregate/' + id,
       }, badge),
       !empty && blockerNode),
+      React.createElement('button', {
+        type: 'button',
+        className: 'dim-jh-btn dim-jh-aliasLink',
+        title: '复制 aggregate/' + id,
+        'aria-label': (copiedId === id ? '已复制 ' : '复制 ') + 'aggregate/' + id,
+        'aria-live': 'polite',
+        onClick: (e) => { e.stopPropagation(); void copyModelId(id); },
+      }, copiedId === id ? '已复制' : '复制 ID'),
       aliasConfig && rename(model),
       React.createElement('span', { className: 'dim-jh-aggChevron', 'aria-hidden': 'true',
         onClick: () => setExpanded(prev => ({ ...prev, [id]: !open })),
@@ -13063,6 +12954,12 @@ export const __modelToggleForTest = ModelToggle;
 export const __creditBalanceRowForTest = CreditBalanceRow;
 
 /**
+ * 账号卡片，供测试真正渲染以断言 `credits?.extra?.zcodeQuotaNote` 的透传
+ * （PR #286 双审 F5 / 变异 M19）。不是公共 API：客户端 bundle 内部使用。
+ */
+export const __accountCardForTest = AccountCard;
+
+/**
  * 「Token 用量」面板，供测试真正渲染。
  *
  * ⚠️ 与上面两个导出同一条取舍：本组件要等账本 RPC 回来、hooks 跑过几轮才会
@@ -13079,7 +12976,31 @@ export const __creditBalanceRowForTest = CreditBalanceRow;
 export const __tokenLedgerPanelForTest = TokenLedgerPanel;
 
 export function JetHubPage({ rpcCall }) {
-  const [selected, setSelected] = React.useState(PROVIDERS[0].id);
+  /**
+   * 供应商级状态（provider id → ProviderStatus），用于侧栏分组与页头弹窗里的开关。
+   *
+   * `null` = 尚未读取成功（分组退化为不分组平铺，弹窗里的开关全部禁用）——
+   * 与「读取到空对象」区分：后者说明服务端确实什么都没返回，也按未读取处理。
+   */
+  const [providerStatuses, setProviderStatuses] = React.useState(null);
+  /**
+   * 供应商自定义显示顺序（「供应商开关」弹窗的拖拽排序，宿主持久化）。
+   *
+   * `null` = 尚未读到 / 读取失败 / 用户从未自定义 —— 三种情况展示侧都按
+   * 声明顺序渲染，界面上无法也不必区分。降级思路与 providerStatuses 一致：
+   * 顺序是**纯展示偏好**，任何一次读取失败都不该打扰用户（区别于开关状态，
+   * 那个失败会显式提示）。
+   */
+  const [providerOrder, setProviderOrder] = React.useState(null);
+  /**
+   * ⚠️ 2026-12-28（Gitee IL6FBH）：左栏也消费这份自定义顺序。
+   * 声明必须排在 `railSections` 的 `useMemo` **之前**（hook 顺序不能倒挂）。
+   */
+  const railSections = React.useMemo(
+    () => buildRailSections(PROVIDERS, providerStatuses, providerOrder),
+    [providerStatuses, providerOrder],
+  );
+  const [selected, setSelected] = React.useState(railSections.channels[0]?.id ?? railSections.pinned[0]?.id);
   // 每次切换 provider 时递增版号，强制重新挂载 ProviderPanel 触发 loadAccounts
   const [version, setVersion] = React.useState(0);
   const [networkState, setNetworkState] = React.useState(null);
@@ -13257,13 +13178,6 @@ export function JetHubPage({ rpcCall }) {
    */
   const checkinPendingCloseRef = React.useRef(null);
   /**
-   * 供应商级状态（provider id → ProviderStatus），driving 左侧分组与页头弹窗里的开关。
-   *
-   * `null` = 尚未读取成功（分组退化为不分组平铺，弹窗里的开关全部禁用）——
-   * 与「读取到空对象」区分：后者说明服务端确实什么都没返回，也按未读取处理。
-   */
-  const [providerStatuses, setProviderStatuses] = React.useState(null);
-  /**
    * `loadProviderStatuses` 的**请求序号**，用来丢弃过期响应（2026-11-07 十一审 P3）。
    *
    * 现在有两类触发源：挂载时一次、以及每次 `model.setDisabled` / `setAllDisabled`
@@ -13318,26 +13232,6 @@ export function JetHubPage({ rpcCall }) {
    * 一快一慢，两者缺一不可 —— 快的防重入，慢的驱动视觉）。
    */
   const providerToggleInFlightRef = React.useRef(new Set());
-  /**
-   * 供应商自定义显示顺序（「供应商开关」弹窗的拖拽排序，宿主持久化）。
-   *
-   * `null` = 尚未读到 / 读取失败 / 用户从未自定义 —— 三种情况展示侧都按
-   * 声明顺序渲染，界面上无法也不必区分。降级思路与 providerStatuses 一致：
-   * 顺序是**纯展示偏好**，任何一次读取失败都不该打扰用户（区别于开关状态，
-   * 那个失败会显式提示）。
-   */
-  const [providerOrder, setProviderOrder] = React.useState(null);
-  /**
-   * 「已关闭供应商跟随手动排序」开关（opt-in，缺省关闭；2026-12-09）。
-   *
-   * 与 `providerOrder` 同一次 `provider.getOrder` 读回。缺省 `false` = 与升级前
-   * 逐字节一致（已关闭组仍按声明序沉底）—— **不能默认打开**：那等于替所有
-   * 老用户改掉他们没要求过的展示顺序。
-   *
-   * ⚠️ 只管左侧 rail；「供应商开关」弹窗自 2026-10-26 起**无条件**跟随
-   * `providerOrder`，不受本开关影响（见 `providerSwitchRows`）。
-   */
-  const [closedFollowsOrder, setClosedFollowsOrder] = React.useState(false);
   /**
    * 排序提交进行中（与账号面板的 `reordering` 同款）。
    *
@@ -13803,75 +13697,27 @@ export function JetHubPage({ rpcCall }) {
       const res = await rpcCall('provider.getOrder', {});
       if (!mounted.current) return;
       setProviderOrder(Array.isArray(res?.order) && res.order.length > 0 ? res.order : null);
-      // 同一往返带回的开关值；旧宿主没有该字段 ⇒ `undefined` ⇒ 按关闭处理
-      // （= 升级前行为，不渲染假开关、也不改顺序）。
-      setClosedFollowsOrder(res?.closedFollowsOrder === true);
     } catch (caught) {
       console.error('[jet-hub] load provider order failed:', caught);
       if (!mounted.current) return;
       setProviderOrder(null);
-      setClosedFollowsOrder(false);
     }
   }, [rpcCall]);
-
-  /**
-   * 切换「已关闭供应商跟随手动排序」。
-   *
-   * ⚠️ 与 `toggleNativeSearch` 同取向：**不做乐观更新** —— 以 RPC 回传的落盘值
-   * 为准。失败时回读一次，避免「界面显示已打开、宿主其实还是关的」这种分叉。
-   */
-  const toggleClosedFollowsOrder = React.useCallback(async (nextEnabled) => {
-    try {
-      const res = await rpcCall('provider.setClosedFollowsOrder', { enabled: nextEnabled });
-      if (!mounted.current) return;
-      setClosedFollowsOrder(res?.enabled === true);
-    } catch (caught) {
-      console.error('[jet-hub] toggle closed provider order failed:', caught);
-      if (!mounted.current) return;
-      await loadProviderOrder();
-    }
-  }, [rpcCall, loadProviderOrder]);
 
   React.useEffect(() => {
     void loadProviderOrder();
   }, [loadProviderOrder]);
 
-  /**
-   * 打开 Jet Hub 时的默认选中卡片 = 自定义序第一位的供应商。
-   *
-   * 初值 `PROVIDERS[0].id` 是**声明序第一位**——providerOrder 是异步读的，
-   * useState 时刻它还是 null，没法一步到位。这里用「一次性纠偏」：
-   * providerOrder 首次到达后，若用户**尚未**手动点过任何卡片（touchedRef），
-   * 把 selected 切到自定义序的第一个**已打开**供应商；一旦用户点过，不再
-   * 接管（避免覆盖用户的选择）。
-   *
-   * ⚠️ 本 effect 的依赖（providerOrder / providerStatuses）**必须**声明在本
-   * effect 之后：`useEffect(fn, deps)` 的 deps 数组由 JS 引擎在进入调用前
-   * 就急切求值，若依赖的 `const` 还在 TDZ（声明之前），**首次渲染就会抛
-   * ReferenceError: Cannot access 'providerOrder' before initialization**，
-   * 整个 Jet Hub 页直接打不开。初版把它放在两个 useState 之前，症状是
-   * 「构建/单测全绿、点开 Jet Hub 白屏」—— 纯源码断言的用例测不到它。
-   *
-   * 「已打开」过滤的原因：自定义序首位若已被关闭，把它选进来会渲染一个
-   * 无账号可管理的空面板——此刻跳到下一个 open 的才是用户想要的。
-   * providerStatuses 未读时保守回退 providerOrder[0]（宁多勿少，与分组
-   * 判据同取向）。
-   */
+  // 状态加载后选中侧栏第一个已打开渠道。用户手动选过就保留其选择。
   const providerTouchedRef = React.useRef(false);
   React.useEffect(() => {
     if (providerTouchedRef.current) return;
-    if (!Array.isArray(providerOrder) || providerOrder.length === 0) return;
-    const firstUsable =
-      providerOrder.find(id => providerStatuses === null || providerStatuses?.[id]?.closed !== true)
-      ?? providerOrder[0];
-    if (typeof firstUsable === 'string' && firstUsable !== selected
-      && PROVIDERS.some(p => p.id === firstUsable)) {
-      setSelected(firstUsable);
+    const firstUsable = railSections.open[0] ?? railSections.channels[0];
+    if (firstUsable && firstUsable.id !== selected) {
+      setSelected(firstUsable.id);
       setVersion(v => v + 1);
     }
-    // providerStatuses 一并依赖：它到达后「首位已关闭 → 跳下一个 open」的纠偏
-    // 才能算准。touchedRef 不进依赖（ref 读取无时序问题）。
-  }, [providerOrder, providerStatuses, selected]);
+  }, [railSections, selected]);
 
   /**
    * 提交拖拽后的新顺序。
@@ -13915,7 +13761,7 @@ export function JetHubPage({ rpcCall }) {
   }, [rpcCall, loadProviderOrder]);
 
   const selectProvider = (id) => {
-    // 用户手动点过卡片 → 「打开 Jet Hub 默认选中自定义序首位」的纠偏不再生效。
+    // 用户选过渠道后，刷新状态时保留选择。
     providerTouchedRef.current = true;
     setSelected(id);
     setVersion(v => v + 1);
@@ -14620,19 +14466,7 @@ export function JetHubPage({ rpcCall }) {
    * 行上**没有开关**（已搬到页头的 `ProviderSwitchPanel`），故这里不再关心
    * 禁用态：那套判据（`models.total === 0` ⇒ 禁用并给出原因）现在只在弹窗里用。
    *
-   * 「已打开」组按 `providerOrder`（弹窗拖拽保存的自定义顺序）排序——与弹窗
-   * 共用同一份顺序（宿主端持久化在 state.json 的 providerOrder 字段）；
-   * `providerOrder === null`（未自定义/读取失败）时 `sortOpenProvidersByOrder`
-   * 返回原数组 = 声明序兜底。
-   *
-   * 「已关闭」组**默认仍按声明顺序沉底**（2026-10-06 用户口径，与升级前逐字节
-   * 一致）；只有用户显式打开 `closedProviderFollowsOrder`（缺省关闭，2026-12-09
-   * opt-in）时才同样跟随 `providerOrder`。判据收在纯函数
-   * `closedProviderGroupRows` 里 —— 开关关闭时它返回**同一个数组引用**。
-   *
-   * ⚠️ 「供应商开关」弹窗的已关闭组**不受本开关影响**：那边自 2026-10-26 起
-   * 就无条件跟随 `providerOrder`（见 `providerToggle` 的 `providerSwitchRows`），
-   * 本开关只决定左侧 rail 要不要跟上同一个顺序。
+   * 侧栏各组按名称排序，供应商开关弹窗的自定义顺序独立保存。
    */
   /**
    * 侧边栏底部操作行的图标（14×14 内联 SVG）。
@@ -14754,7 +14588,7 @@ export function JetHubPage({ rpcCall }) {
    * ② 定时签到（配置一次就不动）
    * ③ 备份与恢复
    * ④ 渠道原生搜索
-   * ⑤ 已关闭供应商排序（opt-in，缺省关闭；2026-12-09）
+   * ⑤ 思考强度
    *
    * ⚠️⚠️ **关闭必须走 `closeSettings()`** —— 它负责「关闭即保存」定时签到。
    *    裸写 `setShowSettings(false)` 会把用户改的时刻静默丢弃
@@ -14898,30 +14732,8 @@ export function JetHubPage({ rpcCall }) {
               }),
               React.createElement('span', { className: 'dim-jh-settingsToggleText' },
                 '为支持原生搜索的渠道（CodeBuddy / WorkBuddy）启用其自带搜索'))),
-          // ⑤ 已关闭供应商排序（opt-in，2026-12-09）
-          //
-          // ⚠️ 默认**关闭**：这是对既有展示顺序的扩大，默认打开会替所有老用户
-          //    改掉他们没要求过的顺序。文案必须把「开了是什么、关了是什么」
-          //    都写出来（与「思考强度」同一条理由）。
-          // ⚠️ 只管左侧 rail；「供应商开关」弹窗自 2026-10-26 起无条件跟随。
-          React.createElement('div', { className: 'dim-jh-settingsSection' },
-            React.createElement('div', { className: 'dim-jh-settingsSectionTitle' }, '供应商排序'),
-            React.createElement('label', {
-              className: 'dim-jh-settingsToggleLine',
-              title: '左侧「已关闭」分组是否跟随「供应商开关」弹窗里保存的自定义顺序。'
-                + '关闭（默认）时已关闭供应商仍按默认顺序显示在最下面，与旧版一致；'
-                + '打开后它们和「已打开」分组一样按你拖拽的顺序排列。',
-            },
-              React.createElement('input', {
-                type: 'checkbox',
-                className: 'dim-jh-switch',
-                checked: closedFollowsOrder,
-                onChange: (event) => void toggleClosedFollowsOrder(event.target.checked),
-              }),
-              React.createElement('span', { className: 'dim-jh-settingsToggleText' },
-                '左侧「已关闭」分组也跟随自定义排序（默认关闭：仍按默认顺序沉底）'))),
           /**
-           * ⑥ 思考强度（2026-11-11 用户要求「加一个开关，开了就是现在的效果，
+           * ⑤ 思考强度（2026-11-11 用户要求「加一个开关，开了就是现在的效果，
            * 关了就是原来的默认效果」）。
            *
            * ⚠️ **默认开**：本功能先于开关上线，默认开才与用户当时看到的、已经
@@ -14967,18 +14779,48 @@ export function JetHubPage({ rpcCall }) {
               : null,
             React.createElement('p', { className: 'dim-jh-settingsNote' },
               '开启后思考更充分，但思考 token 计入输出、与正文共享额度，'
-              + '长回答更早触顶、首字更慢。感觉太慢可以关掉这一项。')))));
+              + '长回答更早触顶、首字更慢。感觉太慢可以关掉这一项。')),
+          // ⑥ analyzeImage 识图工具总开关（2026-12-26 用户要求）。
+          //
+          // ⚠️ 与「渠道原生搜索」同构：不做乐观更新、读取失败降级为默认值
+          //（开）并给出失败提示（与思考强度同一取向）、切换失败回读对齐。
+          React.createElement('div', { className: 'dim-jh-settingsSection' },
+            React.createElement('div', { className: 'dim-jh-settingsSectionTitle' }, 'analyzeImage 识图工具'),
+            React.createElement('label', {
+              className: analyzeImageFailed
+                ? 'dim-jh-settingsToggleLine dim-jh-settingsToggleLineFailed'
+                : 'dim-jh-settingsToggleLine',
+              title: (analyzeImageFailed
+                ? '⚠️ 开关状态读取失败（多为宿主还在运行旧代码），当前显示的是默认值（开启）。'
+                  + '请完全退出并重新打开 DSH 后再试。'
+                : 'analyzeImage：让纯文本模型也能看图的识图工具（图片经识图模型两段式中转）。'
+                  + '关闭后该工具全局不启用：所有渠道的工具表都不再注入它，模型看不到也无法调用。'),
+            },
+              React.createElement('input', {
+                type: 'checkbox',
+                className: 'dim-jh-switch',
+                checked: analyzeImageOn,
+                // 与「渠道原生搜索」同取向：读取失败时**不禁用**，让用户仍能切一次
+                //（切一次成功就说明宿主其实是新的，失败提示自然消失）。
+                disabled: analyzeImageBusy,
+                onChange: (event) => void toggleAnalyzeImage(event.target.checked),
+              }),
+              React.createElement('span', { className: 'dim-jh-settingsToggleText' },
+                '启用 analyzeImage 识图工具（让纯文本模型也能看图）')),
+            analyzeImageFailed
+              ? React.createElement('div', { className: 'dim-jh-settingsInlineFail', role: 'alert' },
+                '⚠️ 读取不到开关状态（宿主可能仍在运行旧代码）。请完全退出并重新打开 DSH。')
+              : null,
+            React.createElement('p', { className: 'dim-jh-settingsNote' },
+              '开（默认）：codearts 的纯文本模型可以借助该工具识图，与现在的行为一致。'
+              + '关：工具全局不启用 —— 所有渠道发给上游的工具表不再包含 analyzeImage，'
+              + '模型看不到它；已注册的直调路径也会被明确拒绝。')))));
           // 模型同步已移到「网关」面板（2026-11-11，用户实测设置在弹窗里找不到）：
           // 同步的就是网关的模型目录，入口跟着目录走才符合直觉。
   }
 
   const renderRail = () => {
-    // ⚠️ 「聚合从渠道里被拆走」这件事由 `buildRailSections`（纯函数，已导出）保证，
-    // 行为级用例在 `tests/unit/rail-pinned-aggregate.spec.ts`。**不要**把拆分逻辑写回
-    // 这个闭包：闭包没有导出、只能靠源码正则验证，而实测有两种写法能同时满足那三条
-    // 源码断言（`const { pinned } = splitPinnedProviders(PROVIDERS); const channels = PROVIDERS;`
-    // 以及把 `groupProviders(channels, …)` 换成别名）—— 两句都绿、聚合却回到了渠道组里。
-    const sections = buildRailSections(PROVIDERS, providerStatuses);
+    const sections = railSections;
     const pinnedBlock = sections.pinned.length > 0
       ? React.createElement('div', { className: 'dim-jh-railPinned', key: 'pinned' },
           React.createElement('div', { className: 'dim-jh-railGroupTitle' }, '跨渠道'),
@@ -14992,28 +14834,8 @@ export function JetHubPage({ rpcCall }) {
       list.map(p => renderProviderRow(p)));
     return [
       pinnedBlock,
-      // ⚠️ 第三个实参 = **声明顺序**（注册表全量 id）。传它才能让
-      // `providerOrder` 里缺失的**新增** provider 落回它该在的位置，
-      // 而不是被缀到末尾（真实缺陷，2026-10-17 用户报障
-      // 「minimax 国际版的顺序应该在中国版下面」）。
-      group(
-        `已打开 (${sections.open.length})`,
-        sortOpenProvidersByOrder(sections.open, providerOrder, PROVIDERS.map(p => p.id)),
-        'open',
-      ),
-      // 「已关闭」组默认**不参与**自定义排序（2026-10-06 口径，与升级前逐字节
-      // 一致）；只有用户显式打开 `closedProviderFollowsOrder` 才跟随
-      // `providerOrder`（2026-12-09 opt-in）。判据在纯函数里，缺省返回同一引用。
-      group(
-        `已关闭 (${sections.closed.length})`,
-        closedProviderGroupRows(
-          sections.closed,
-          providerOrder,
-          PROVIDERS.map(p => p.id),
-          closedFollowsOrder,
-        ),
-        'closed',
-      ),
+      group(`已打开 (${sections.open.length})`, sections.open, 'open'),
+      group(`已关闭 (${sections.closed.length})`, sections.closed, 'closed'),
     ];
   };
 
@@ -15119,6 +14941,55 @@ export function JetHubPage({ rpcCall }) {
   }, [rpcCall, loadReasoningDefaultStatus]);
 
   React.useEffect(() => { void loadReasoningDefaultStatus(); }, [loadReasoningDefaultStatus]);
+
+  /**
+   * 「analyzeImage 识图工具」总开关（2026-12-26 用户要求）。
+   *
+   * 与 {@link toggleNativeSearch} / `toggleReasoningDefault` **逐字同构**：
+   * 不做乐观更新、读取失败降级为默认值（开）并标记失败、切换失败时回读一次
+   * 与服务端对齐。
+   *
+   * ⚠️ 默认 `true` 而不是 `false`：本功能先于开关上线，读取未回来之前显示「开」
+   * 才与用户此刻的实际体验一致（显示「关」会让他以为功能已经没了）。
+   */
+  const [analyzeImageOn, setAnalyzeImageOn] = React.useState(true);
+  const [analyzeImageBusy, setAnalyzeImageBusy] = React.useState(false);
+  const [analyzeImageFailed, setAnalyzeImageFailed] = React.useState(false);
+
+  const loadAnalyzeImageStatus = React.useCallback(async () => {
+    try {
+      const res = await rpcCall('analyzeImage.getEnabled', {});
+      if (!mounted.current) return;
+      setAnalyzeImageOn(res?.enabled !== false);
+      setAnalyzeImageFailed(false);
+    } catch (caught) {
+      // ⚠️ 宿主可能还是旧代码（没有这条 RPC）⇒ 记 warn 并保留默认「开」，
+      //    不要弹错误：功能本身照常在跑（旧宿主里它是硬编码开启的）。
+      console.warn('[jet-hub] load analyzeImage status failed:', caught);
+      if (!mounted.current) return;
+      setAnalyzeImageOn(true);
+      setAnalyzeImageFailed(true);
+    }
+  }, [rpcCall]);
+
+  const toggleAnalyzeImage = React.useCallback(async (nextEnabled) => {
+    setAnalyzeImageBusy(true);
+    try {
+      const res = await rpcCall('analyzeImage.setEnabled', { enabled: nextEnabled });
+      if (!mounted.current) return;
+      setAnalyzeImageOn(res?.enabled !== false);
+      setAnalyzeImageFailed(false);
+    } catch (caught) {
+      console.error('[jet-hub] toggle analyzeImage failed:', caught);
+      if (!mounted.current) return;
+      // 保留原状态：重新拉一次以确保与服务端一致。
+      await loadAnalyzeImageStatus();
+    } finally {
+      if (mounted.current) setAnalyzeImageBusy(false);
+    }
+  }, [rpcCall, loadAnalyzeImageStatus]);
+
+  React.useEffect(() => { void loadAnalyzeImageStatus(); }, [loadAnalyzeImageStatus]);
 
   /**
    * 「新建账号时自动打开浏览器授权页」开关的写入（2026-11-23）。

@@ -29,6 +29,7 @@
  */
 
 import { orderAfterDrop } from './account-order.js';
+import { railPinyinInitialOf } from './rail-pinyin-table.js';
 
 export const PINNED_PROVIDER_IDS = Object.freeze([]);
 
@@ -60,24 +61,153 @@ export function splitPinnedProviders(providers) {
  * ⇒ 把「拆分 + 分组」抽成这个**纯函数**，由 `tests/unit/rail-pinned-aggregate.spec.ts`
  * 行为级断言（传真的 `PROVIDERS` 进来，看 `open`/`closed` 里到底有没有聚合）。
  *
- * @param {readonly {id?: string}[]} providers 全量供应商（`PROVIDERS`）
+ * @param {readonly {id?: string, label?: string}[]} providers 全量供应商（`PROVIDERS`）
  * @param {Record<string, {closed?: boolean}> | null} statuses 供应商状态；`null` = 还没读到
+ * @param {readonly string[] | null} [order] 用户自定义的显示顺序（`providerOrder`，弹窗拖拽持久化）
  * @returns {{ pinned: {id?: string}[], channels: {id?: string}[], open: {id?: string}[], closed: {id?: string}[] }}
  *   `pinned` 是置顶渠道（不进任何一组）、`channels` 是拆掉置顶后的普通渠道、
  *   `open`/`closed` 只在 `statuses !== null` 时有内容（`null` 时都是 `[]`）。
+ *
+ * ## 排序（Gitee IL6FBH，2026-12-28）
+ *
+ * 报障：「供应商按首字母排列之后，同一品牌的两家（如腾讯的 CodeBuddy / WorkBuddy）
+ * 被拆得很远，切换要翻很久」。⇒ `order` **非空时按它排**，为空时仍按显示名
+ * （`compareRailNames`，PR #276 的既定口径）。
+ *
+ * ⚠️ 用**空数组回落**而不是新增开关是刻意的：只有**真的拖过**「供应商开关」弹窗的用户
+ * 才会写 `providerOrder`，没拖过的人看到的顺序**逐字不变**（不会因为本改动被动重排）。
+ *
+ * ⚠️ `order` 里没出现的 id（例如新版本新增的渠道）**排在最后并保持原相对次序**，
+ * 不要用「未知 → 0」把它们顶到最前面（那会让新渠道突然跑到用户自定义顺序之前）。
  */
-export function buildRailSections(providers, statuses) {
+export function buildRailSections(providers, statuses, order = null) {
   const { pinned, channels } = splitPinnedProviders(providers);
+  // splitPinnedProviders 创建了新数组，排序不会改注册表、弹窗拖拽顺序或聚合候选。
+  const seq = Array.isArray(order) ? order : [];
+  if (seq.length > 0) {
+    const rank = new Map();
+    seq.forEach((id, index) => { if (!rank.has(id)) rank.set(id, index); });
+    const last = Number.MAX_SAFE_INTEGER;
+    channels.sort((a, b) => (rank.get(a.id) ?? last) - (rank.get(b.id) ?? last));
+  } else {
+    channels.sort(compareRailNames);
+  }
   if (statuses === null) return { pinned, channels, open: [], closed: [] };
   const { open, closed } = groupProviders(channels, statuses);
   return { pinned, channels, open, closed };
 }
 
+export const RAIL_PINYIN_LOCALE = 'zh-CN-u-co-pinyin';
+const RAIL_COLLATOR_OPTIONS = Object.freeze({ numeric: true, sensitivity: 'base' });
+
+/**
+ * 创建「同首字母内按全名排序」用的 Collator，并**探测拼音 collation 是否真的生效**。
+ *
+ * ⚠️ small-icu（没有 zh 排序数据）下 `Intl.Collator('zh-CN-u-co-pinyin')` **不抛错**，
+ * 而是静默退化成默认排序（实测变成码点序：百智云→d、超级麦吉→o、豆包→o）。
+ * 故必须看 `resolvedOptions().collation === 'pinyin'`，否则显式降级到默认 locale 的
+ * Collator，并经 {@link railCollatorInfo} 把降级状态标注出去（README 有说明）。
+ * 首字母分组不依赖 Collator（用内置拼音首字母表），降级只影响同组内的先后。
+ */
+export function createRailCollator(makeCollator = (locale, options) => new Intl.Collator(locale, options)) {
+  let collator = null;
+  try {
+    collator = makeCollator(RAIL_PINYIN_LOCALE, RAIL_COLLATOR_OPTIONS);
+  } catch {
+    collator = null; // 旧引擎不认识 -u-co- 扩展时可能直接抛
+  }
+  if (collator) {
+    try {
+      if (collator.resolvedOptions().collation === 'pinyin') {
+        return { collator, pinyin: true, fallback: null };
+      }
+    } catch {
+      // resolvedOptions 都给不了 ⇒ 当不支持处理
+    }
+  }
+  return { collator: makeCollator('zh-CN', RAIL_COLLATOR_OPTIONS), pinyin: false, fallback: 'zh-CN' };
+}
+
+const railCollatorState = createRailCollator();
+export const railCollator = railCollatorState.collator;
+
+/** 当前排序器的状态（降级时 pinyin=false —— 见 createRailCollator）。 */
+export function railCollatorInfo() {
+  const resolved = railCollator.resolvedOptions();
+  return {
+    pinyin: railCollatorState.pinyin,
+    fallback: railCollatorState.fallback,
+    collation: resolved.collation,
+    locale: resolved.locale,
+  };
+}
+
+if (!railCollatorState.pinyin) {
+  console.warn('[jet-hub] 当前运行时缺少 zh 拼音排序数据（small-icu?），中文在同一首字母内退化为默认排序。');
+}
+
+/**
+ * 比较用的「排序名」：去掉厂商括注（`(智谱)` / `(国际版)` …）与「国际站」后缀，
+ * 让同一站点的不同版本落到同一个名字上；NFKC 先把全角括号/全角字母归一。
+ * label 为空时回退到 id（否则无 label 的条目会全部落到同一个空名字上）。
+ */
+export function railName(provider) {
+  const label = String(provider?.label ?? '').normalize('NFKC').trim();
+  return (label || String(provider?.id ?? ''))
+    .replace(/\s*\([^()]*\)$/, '').replace(/\s+国际站$/, '');
+}
+
+/**
+ * 地区档位：0 = 中国版/国内版，1 = 中性（无地区后缀），2 = 国际版/国际站。
+ * 只在 railName 归一后**同名**时用来把国内/中性版排在前面（见 compareRailNames）。
+ */
+export function railRegionRank(provider) {
+  const label = String(provider?.label ?? '');
+  if (/国际[版站]/.test(label)) return 2;
+  if (/[（(]\s*(中国版|国内版)\s*[)）]/.test(label)) return 0;
+  return 1;
+}
+
+/**
+ * 分组首键：
+ * - 汉字：查内置拼音首字母表（`rail-pinyin-table.js`，首读音）。**不能**拿
+ *   Collator 当边界：ICU 对同音字还有次级顺序，拿一个字当「某字母最小字」会把
+ *   他/她/它 归到 s、西/夕/希/吸 归到 w、鹅 归到 d……（真实缺陷）。
+ *   表外汉字（罕见字 / 扩展 B 及以后）回退到首字本身：归类稳定，但不是拼音序。
+ * - 数字开头：把**整段**前导数字当 key，配合 collator 的 numeric 让 2X 排在 10X 前。
+ * - 其余：取首个码点（Array.from 取，代理对不会被劈成半个）。
+ */
+export function railInitial(name) {
+  const normalized = String(name ?? '').normalize('NFKC').trim();
+  const first = Array.from(normalized)[0] || '';
+  if (!first) return '';
+  if (/\p{Script=Han}/u.test(first)) return railPinyinInitialOf(first) || first;
+  const digits = /^[0-9]+/.exec(normalized);
+  return digits ? digits[0] : first;
+}
+
+/**
+ * 侧栏排序的比较器（交给 Array.prototype.sort）：
+ * 1. 首键：拼音首字母 / 首个字符 / 整段前导数字；
+ * 2. 同首字母内按全名比较（railCollator：ICU zh pinyin 序，中文在拉丁字母前）；
+ * 3. 归一后同名时：中国版/国内版 → 中性 → 国际版/国际站；
+ * 4. 最后按 id（对注册表声明顺序不敏感 —— 同名站点不会因声明先后翻转）。
+ */
+export function compareRailNames(a, b) {
+  const left = railName(a);
+  const right = railName(b);
+  return railCollator.compare(railInitial(left), railInitial(right))
+    || railCollator.compare(left, right)
+    || railRegionRank(a) - railRegionRank(b)
+    || railCollator.compare(String(a?.id ?? ''), String(b?.id ?? ''));
+}
+
 /**
  * 按「已打开 / 已关闭」把供应商分成两组。
  *
- * - 组内**保持传入顺序**（即 `PROVIDERS` 的声明顺序），不做任何重排：用户对
- *   供应商的认知顺序是稳定的，每次刷新都按别的方式排序会让人找不到它。
+ * - 组内**保持传入顺序**，本函数自身不重排。侧栏调用方
+ *   {@link buildRailSections} 传入的是已经按显示名排好序的 `channels`；
+ *   单独调用本函数（测试/兼容）时输入顺序是什么输出就是什么。
  * - 状态缺失（`provider.status` 尚未返回、或该 provider 不在响应里）一律归入
  *   **已打开**：宁多勿少。若归入已关闭，一次请求失败就会让整列供应商看起来
  *   被关掉了，用户会以为数据丢了。
@@ -218,9 +348,7 @@ export function summarizeProviderToggle(enabled, res) {
  *   2026-10-26（`47f2dfc7`）已被「已关闭的供应商也应该支持调整顺序」覆盖：
  *   现在「供应商开关」弹窗的已打开、已关闭两组都调用本函数（见
  *   {@link providerSwitchRows}），`order` 为空时才回落到声明顺序。
- * - 左侧 rail 的已关闭组是**例外**：默认仍按声明序（2026-10-06 口径），只有
- *   opt-in 开关 `closedProviderFollowsOrder`（缺省 false，2026-12-09）打开时
- *   才经 {@link closedProviderGroupRows} 调用本函数。
+ * - 侧栏独立使用 {@link buildRailSections} 按名称分组排列。
  *
  * ⚠️ 排序必须**稳定**：`Array.prototype.sort` 自 ES2019 起规范保证稳定，
  * 两个都未定位的条目保持声明相对顺序 —— 依赖该保证，勿换成非稳定排序。
@@ -478,7 +606,7 @@ export function nextProviderOrderAfterGroupDrop(
 }
 
 /**
- * 左侧 rail 的「已关闭」组按开关决定是否跟随自定义顺序（纯函数）。
+ * @deprecated 兼容旧客户端的已关闭组手动排序逻辑。当前侧栏只用 {@link buildRailSections}。
  *
  * ## 双态（2026-12-09，opt-in）
  *

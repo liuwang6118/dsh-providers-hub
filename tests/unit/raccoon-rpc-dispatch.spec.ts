@@ -126,6 +126,10 @@ describe('Raccoon 的 RPC 分派', () => {
     //    但代码照样登记 —— 能领就领，领不到如实报 0 项。
     expect(Object.keys(onboarding).sort(), '能力表漏了某一家的新手任务')
       .toEqual(['loomy', 'magicrew', 'magicrewintl', 'raccoon'])
+    // 千问已从一次性新手任务迁移到每日签到域（qwenwork-wiring 守卫）。
+    for (const id of ['qwenwork', 'qwenworkintl']) {
+      expect(onboarding[id]).toBeUndefined()
+    }
     for (const id of ['loomy', 'raccoon', 'magicrew', 'magicrewintl']) {
       expect(onboarding[id]?.status, `${id} 缺少 status`).toBeTypeOf('function')
       expect(onboarding[id]?.claim, `${id} 缺少 claim`).toBeTypeOf('function')

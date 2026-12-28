@@ -10,14 +10,13 @@ import {
 } from '../../src/canonical-models.js'
 
 describe('normalizeModelKey：命名空间与前缀', () => {
-  it('剥 cline 的命名空间前缀，保留末段', () => {
-    expect(normalizeModelKey('cline-free/deepseek-v4.1-flash')).toBe('deepseek-v4-1-flash')
+  // ⚠️ 2026-12-24 用户定案推翻旧行为：免费与付费**必须分池**（互不顶替），
+  //    因此 `cline-free/x` 与 `x:free` 不再剥成付费键，而是保留/归一到 `-free` 独立键。
+  it('免费命名空间与 `:free` 归一到 `-free` 独立键，不混入付费键', () => {
+    expect(normalizeModelKey('cline-free/deepseek-v4.1-flash')).toBe('deepseek-v4-1-flash-free')
     expect(normalizeModelKey('deepseek/deepseek-v4.1-flash')).toBe('deepseek-v4-1-flash')
     expect(normalizeModelKey('cline-pass/deepseek-v4.1-flash')).toBe('deepseek-v4-1-flash')
-  })
-
-  it('去 `:free` 后缀', () => {
-    expect(normalizeModelKey('kimi-k2.6:free')).toBe('kimi-k2-6')
+    expect(normalizeModelKey('kimi-k2.6:free')).toBe('kimi-k2-6-free')
   })
 
   it('剥 raccoon 的 `sn-` 前缀', () => {
@@ -161,23 +160,31 @@ describe('主通道声明（T4：qoder 的 id 是内部代号）', () => {
 
   /**
    * ⚠️ 腾讯 Marvis（2026-11-09）：`deepseek-v4-pro-external` 是**服务端自动路由槽位** ——
-   * 实测它落到 `deepseek-v4-1-flash-261017`，而 `app-auto` 落到另一个模型
-   * （`deepseek-v4-flash-202605`）⇒ id 本身**不携带模型身份**，且会随上游路由
-   * 策略变化。真名只在展示名里（`DeepSeek V4.1 Flash`）⇒ 必须走 name 通道，
-   * 与 qoder / accio 同因。
+   * id 本身**不携带模型身份**，且会随上游路由策略变化。2026-12-23 起展示名 = 槽位 id。
+   * 二轮审查指出：按 2026-11-14 旧探针把 `deepseek-v4-pro-external` / `main-auto`
+   * 显式映射到 `deepseek-v4-1-flash` 与 magpie 新目录命名相悖 ⇒ 已撤回显式映射，
+   * 11 个槽位各自独立（后续要归并必须先逐槽实测 `response.model`）。
    */
   it('★ marvis 走 name 通道（deepseek-v4-pro-external 是自动路由槽位，id 不携带模型身份）', () => {
     expect(channelOf('marvis')).toBe('name')
   })
 
-  it('★ 回归：marvis 的 deepseek-v4-pro-external 与 codearts 的 deepseek-v4.1-flash 归到同一个键', () => {
-    // ⚠️ 判据是「**跨渠道同键**」，不是「字符串相等」—— 后者是近同义反复。
-    //    展示名逐字相同（`DeepSeek V4.1 Flash`）⇒ 两边归一化后必须同一个键，
-    //    否则聚合里会出现两个「DeepSeek V4.1 Flash」，用户按名字根本分不出。
-    const marvisKey = canonicalKeyFor('marvis', 'deepseek-v4-pro-external', 'DeepSeek V4.1 Flash')?.key
+  it('★ marvis 不登记显式映射：11 个槽位各自独立（二轮审查撤回了旧 pro/main-auto → flash 映射）', () => {
     const codeartsKey = canonicalKeyFor('codearts', 'deepseek-v4.1-flash', 'DeepSeek V4.1 Flash')?.key
-    expect(marvisKey).toBeDefined()
-    expect(marvisKey).toBe(codeartsKey)
+    const pro = canonicalKeyFor('marvis', 'deepseek-v4-pro-external', 'deepseek-v4-pro-external')
+    expect(pro?.key).toBe('deepseek-v4-pro-external')
+    expect(pro?.key).not.toBe(codeartsKey)
+    expect(pro?.via).toBe('id')
+    expect(canonicalKeyFor('marvis', 'main-auto', 'main-auto')?.key).toBe('main-auto')
+    expect(
+      canonicalKeyFor('marvis', 'deepseek-v4.1-flash-external', 'deepseek-v4.1-flash-external')?.key,
+    ).toBe('deepseek-v4-1-flash-external')
+    expect(
+      canonicalKeyFor('marvis', 'deepseek-v4.1-flash-official', 'deepseek-v4.1-flash-official')?.key,
+    ).toBe('deepseek-v4-1-flash-official')
+    expect(
+      canonicalKeyFor('marvis', 'hunyuan-turbos-vision', 'hunyuan-turbos-vision')?.key,
+    ).toBe('hunyuan-turbos-vision')
   })
 
   it('★ 回归：accio 的 Qwen 3.8 Flash 必须与 loomy / qoder / trae 归到同一个键', () => {
@@ -564,10 +571,10 @@ describe('PR #89 对抗审计 D 域：补丁查找必须与排除集同口径（
    */
   it.each([
     ['ZAI_GLM-5.3-FLASH', 'glm-5-3-flash', '全大写'],
-    ['zai_glm-5.3-flash:free', 'glm-5-3-flash', '带 :free 后缀'],
+    ['zai_glm-5.3-flash:free', 'glm-5-3-flash-free', '带 :free 后缀'],
     ['zai_glm-5.3-flash ', 'glm-5-3-flash', '尾随空格'],
     ['ZAICODING_GLM-5.3', 'glm-5-3', '全大写'],
-    ['zaicoding_glm-5.3:free', 'glm-5-3', '带 :free 后缀'],
+    ['zaicoding_glm-5.3:free', 'glm-5-3-free', '带 :free 后缀'],
     ['zaicoding_glm-5.3 ', 'glm-5-3', '尾随空格'],
   ])('★★★ 书写形态变体 %s 必须照样归到 %s（%s）', (realId, want) => {
     expect(canonicalKeyFor('autoclaw', realId, 'whatever')?.key).toBe(want)
@@ -594,6 +601,44 @@ describe('PR #89 对抗审计 D 域：补丁查找必须与排除集同口径（
     expect(canonicalKeyFor('autoclaw', 'ZAI_AUTO', 'Auto (AutoClaw)')?.key).toBe('zai_auto')
     expect(canonicalKeyFor('workbuddy', 'AUTO', 'Auto')).toBeUndefined()
     expect(canonicalKeyFor('workbuddy', 'auto:free', 'Auto')).toBeUndefined()
+  })
+
+  it('★★ 不传 isFree 时，仅凭 id 字面免费标识（cline-free/ 命名空间）也必须分到 -free 池', () => {
+    // ⚠️ 下游（部分调用方 / 旧数据）不会带 isFree；分池不能只靠选项那一路。
+    expect(canonicalKeyFor('cline', 'cline-free/deepseek-v4.1-flash', 'DeepSeek V4.1 Flash')?.key)
+      .toBe('deepseek-v4-1-flash-free')
+    // 对照：付费命名空间 + 不传 isFree ⇒ 送进付费池（不能把整家 cline 都当免费）。
+    expect(canonicalKeyFor('cline', 'cline-pass/deepseek-v4.1-flash', 'DeepSeek V4.1 Flash')?.key)
+      .toBe('deepseek-v4-1-flash')
+    expect(canonicalKeyFor('opencode', 'deepseek-v4.1-flash-free', 'DeepSeek V4.1 Flash Free')?.key)
+      .toBe('deepseek-v4-1-flash-free')
+    expect(canonicalKeyFor('buddy', 'deepseek-v4.1-flash', 'DeepSeek V4.1 Flash')?.key)
+      .toBe('deepseek-v4-1-flash')
+  })
+
+  it('★★★ 免费与付费分池：免费池只收免费候选、付费池只收付费候选（2026-12-24 用户定案）', () => {
+    const virtuals = buildVirtualModels({
+      cline: [
+        { id: 'cline-free/deepseek-v4.1-flash', name: 'DeepSeek V4.1 Flash · 免费', isFree: true },
+        { id: 'cline-pass/deepseek-v4.1-flash', name: 'DeepSeek V4.1 Flash', isFree: false },
+      ],
+      opencode: [
+        { id: 'deepseek-v4.1-flash-free', name: 'DeepSeek V4.1 Flash Free', isFree: true },
+      ],
+      buddy: [
+        { id: 'deepseek-v4.1-flash', name: 'DeepSeek-V4.1-Flash' },
+      ],
+    })
+    const paid = virtuals.find((v) => v.key === 'deepseek-v4-1-flash')
+    const free = virtuals.find((v) => v.key === 'deepseek-v4-1-flash-free')
+    expect(paid?.candidates.map((c) => `${c.provider}/${c.realId}`).sort()).toEqual([
+      'buddy/deepseek-v4.1-flash',
+      'cline/cline-pass/deepseek-v4.1-flash',
+    ])
+    expect(free?.candidates.map((c) => `${c.provider}/${c.realId}`).sort()).toEqual([
+      'cline/cline-free/deepseek-v4.1-flash',
+      'opencode/deepseek-v4.1-flash-free',
+    ])
   })
 })
 
@@ -670,5 +715,128 @@ describe('deepseek 的日期快照后缀（-1017 / -0813）：归到对应无后
       .toBe('deepseek-v4-1-flash-sg')
     expect(canonicalKeyFor('workbuddy', 'deepseek-v4.1-flash', 'Deepseek-V4.1-Flash')?.key)
       .toBe('deepseek-v4-1-flash')
+  })
+
+  it('补齐的 3 个 DeepSeek 规范键拥有可读展示名且不改变归组', () => {
+    expect(canonicalDisplayName('deepseek-v4-pro-official')).toBe('DeepSeek V4 Pro Official')
+    expect(canonicalDisplayName('deepseek-v4-1-flash-1214')).toBe('DeepSeek V4.1 Flash 1214')
+    expect(canonicalDisplayName('deepseek-v4-1-flash-sg')).toBe('DeepSeek V4.1 Flash SG')
+
+    const traeProOfficial = canonicalKeyFor('trae', 'DeepSeek-V4-Pro-Official', 'DeepSeek-V4-Pro')
+    expect(traeProOfficial?.key).toBe('deepseek-v4-pro-official')
+    expect(canonicalDisplayName(traeProOfficial!.key)).toBe('DeepSeek V4 Pro Official')
+    expect(traeProOfficial?.key).not.toBe('deepseek-v4-pro')
+
+    const trae1214 = canonicalKeyFor('trae', 'deepseek-v4.1-flash-1214', 'DeepSeek-V4.1-Flash-1214')
+    expect(trae1214?.key).toBe('deepseek-v4-1-flash-1214')
+    expect(canonicalDisplayName(trae1214!.key)).toBe('DeepSeek V4.1 Flash 1214')
+    expect(trae1214?.key).not.toBe('deepseek-v4-1-flash')
+
+    const modelscope1214 = canonicalKeyFor('modelscope', 'deepseek-ai/DeepSeek-V4.1-Flash-1214', 'DeepSeek-V4.1-Flash-1214')
+    expect(modelscope1214?.key).toBe('deepseek-v4-1-flash-1214')
+    expect(canonicalDisplayName(modelscope1214!.key)).toBe('DeepSeek V4.1 Flash 1214')
+
+    const workbuddySg = canonicalKeyFor('workbuddy', 'deepseek-v4.1-flash-sg', 'Deepseek-V4.1-Flash')
+    expect(workbuddySg?.key).toBe('deepseek-v4-1-flash-sg')
+    expect(canonicalDisplayName(workbuddySg!.key)).toBe('DeepSeek V4.1 Flash SG')
+    expect(workbuddySg?.key).not.toBe('deepseek-v4-1-flash')
+  })
+
+  // 已登记的 9 个 DeepSeek 规范键的展示名**精确值**回归锁（PR #281 双审补齐）。
+  // ⚠️ 这不是「全部可产出键」的枚举守卫：PR #281 文档实测的 28 个真实 id 里，
+  //    另有 5 个规范键尚未登记展示名（display === key，见下一条用例）。是否命名
+  //    需要产品决策，别顺手往 CANONICAL_NAMES 加条目；全量枚举守卫见 follow-up。
+  it('已登记的 9 个 DeepSeek 规范键展示名精确（非裸键）', () => {
+    const expected: ReadonlyArray<readonly [key: string, display: string]> = [
+      ['deepseek-v4-1-flash', 'DeepSeek V4.1 Flash'],
+      ['deepseek-v4-1-flash-1214', 'DeepSeek V4.1 Flash 1214'],
+      ['deepseek-v4-1-flash-sg', 'DeepSeek V4.1 Flash SG'],
+      ['deepseek-v4-flash', 'DeepSeek V4 Flash'],
+      ['deepseek-v4-flash-0731', 'DeepSeek V4 Flash 0731'],
+      ['deepseek-v4-flash-official', 'DeepSeek V4 Flash Official'],
+      ['deepseek-v4-pro', 'DeepSeek V4 Pro'],
+      ['deepseek-v4-pro-official', 'DeepSeek V4 Pro Official'],
+      ['deepseek-flash', 'DeepSeek Flash'],
+    ]
+    expect(expected).toHaveLength(9)
+    for (const [key, display] of expected) {
+      // 逐字相等（不是 startsWith / not.toBe key）：展示名漂移一个字即红。
+      expect(canonicalDisplayName(key), key).toBe(display)
+      // 自检：回归表里不允许出现「期望值就是裸键」的恒真行。
+      expect(display).not.toBe(key)
+    }
+  })
+
+  // 已知裸键集合的回归锁（PR #281 双审补齐，对应上一条的「不是全量」）。
+  // 数据源：docs/agent-notes/deepseek-model-fingerprints.md 实测的 28 个非聚合
+  // DeepSeek 真实 id（22 在库已采样〔含 2 个部分样本〕+ 3 库外排除 + 3 账号受限
+  // 未完成）。这 28 个 id 经
+  // canonicalKeyFor 收敛为 11 个规范键：6 个已登记展示名、5 个未命名（display === key）。
+  // ⚠️ 这是**文档快照**枚举：各渠道远端目录以后新增的模型不在这 28 条里，全量
+  //    枚举守卫见 follow-up。5 个裸键是否命名需要产品决策 —— 本用例只把「当前已知
+  //    的裸键恰是这 5 个」钉死：任一个裸键被命名（或已登记键丢了名字），
+  //    以及让这 11 个键集合发生变化的归组漂移，都会红。
+  it('PR #281 文档实测的 28 个 DeepSeek 真实 id：未登记裸键恰为已知 5 个', () => {
+    const ids: ReadonlyArray<readonly [provider: string, realId: string]> = [
+      // 一、在样本库内、已采样（22）
+      ['buddy', 'deepseek-v3-2-volc'],
+      ['buddy', 'deepseek-v4-flash'],
+      ['buddy', 'deepseek-v4-pro'],
+      ['buddy', 'deepseek-v4.1-flash'],
+      ['codearts', 'deepseek-v4.1-flash-1017'],
+      ['doubao', 'person-deepseek-v4-1-flash-261017'],
+      ['doubao', 'person-deepseek-v4-pro-ga-260813'],
+      ['lobsterai', 'deepseek-flash'],
+      ['lobsterai', 'deepseek-v4-flash'],
+      ['lobsterai', 'deepseek-v4-pro'],
+      ['modelscope', 'deepseek-ai/DeepSeek-V4-Pro-0813'],
+      ['modelscope', 'deepseek-ai/DeepSeek-V4.1-Flash-1017'],
+      ['modelscope', 'deepseek-ai/DeepSeek-V4.1-Flash-1214'],
+      ['today', 'deepseek-v4.1-flash'],
+      ['todayintl', 'deepseek-v4.1-flash'],
+      ['trae', 'DeepSeek-V4-Flash'],
+      ['trae', 'DeepSeek-V4-Pro'],
+      ['trae', 'DeepSeek-V4-Pro-Official'],
+      ['trae', 'deepseek-v4.1-flash'],
+      ['trae', 'deepseek-v4.1-flash-1214'],
+      ['workbuddy', 'deepseek-v4.1-flash'],
+      ['workbuddy', 'deepseek-v4.1-flash-sg'],
+      // 二、不在参考库内（3）
+      ['trae', 'deepseek-V3'],
+      ['trae', 'deepseek-V3.1'],
+      ['lobsterai', 'deepseek-v4-flash-vision-exp'],
+      // 三、未完成采样（3，账号受限）
+      ['opencode', 'deepseek-v4.1-flash-free'],
+      ['opencode', 'deepseek-v4.1-flash'],
+      ['opencode', 'deepseek-v4-pro'],
+    ]
+    expect(ids).toHaveLength(28)
+    const keys = new Set<string>()
+    for (const [provider, realId] of ids) {
+      const got = canonicalKeyFor(provider, realId, realId)
+      expect(got, `${provider}/${realId} 应产出规范键`).toBeDefined()
+      keys.add(got!.key)
+    }
+    expect(keys.size).toBe(11)
+    const unnamed = [...keys].filter((key) => canonicalDisplayName(key) === key).sort()
+    expect(unnamed).toEqual([
+      'deepseek-v3',
+      'deepseek-v3-1',
+      'deepseek-v3-2-volc',
+      'deepseek-v4-1-flash-free',
+      'deepseek-v4-flash-vision-exp',
+    ])
+    // 其余 6 个键在上一条用例里已有精确值；这里锁住的是「这 28 个 id 落到的
+    // 已登记键集合恰好是这 6 个」（只钉集合，不钉逐 id 归组 —— 例如仅把 trae 的
+    // 1214 并进父键不会改变集合，那条由 PR 自带的 `补齐的 3 个…` 用例锁住）。
+    const named = [...keys].filter((key) => !unnamed.includes(key)).sort()
+    expect(named).toEqual([
+      'deepseek-v4-1-flash',
+      'deepseek-v4-1-flash-1214',
+      'deepseek-v4-1-flash-sg',
+      'deepseek-v4-flash',
+      'deepseek-v4-pro',
+      'deepseek-v4-pro-official',
+    ])
   })
 })

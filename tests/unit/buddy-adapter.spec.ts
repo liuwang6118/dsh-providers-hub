@@ -383,7 +383,135 @@ describe('BuddyAdapter', () => {
         signal: new AbortController().signal,
       } as never)
       const usage = chunks.find((chunk) => chunk.type === 'usage')
-      expect(usage).toMatchObject({ usage: { inputTokens: 1000, outputTokens: 10, cacheReadTokens: 0 } })
+      expect(usage).toMatchObject({
+        usage: { inputTokens: 1000, outputTokens: 10, cacheReadTokens: 0, totalTokens: 1010 },
+      })
+    })
+
+    it('★★ 输出 totalTokens，并在上游给出 cache_write_tokens 时一并透传计入', async () => {
+      // Issue #288：totalTokens 缺席且 cacheWriteTokens 未定义时，DSH normalizeUsage 会整条丢弃 usage。
+      const adapter = makeAdapter({
+        fetchImpl: async () => sseResponse(
+          'data: {"choices":[{"delta":{"content":"x"}}],"usage":{"prompt_tokens":1000,"completion_tokens":10,'
+          + '"prompt_tokens_details":{"cached_tokens":800,"cache_write_tokens":5}}}\n\n'
+          + 'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n',
+        ),
+      })
+      const chunks = await collectChunks(adapter, {
+        model: 'deepseek-v4.1-flash',
+        messages: [{ role: 'user', content: 'hi' }],
+        signal: new AbortController().signal,
+      } as never)
+      const usage = chunks.find((chunk) => chunk.type === 'usage')
+      expect(usage).toMatchObject({
+        usage: {
+          inputTokens: 195,
+          outputTokens: 10,
+          cacheReadTokens: 800,
+          cacheWriteTokens: 5,
+          totalTokens: 1010,
+        },
+      })
+    })
+
+    it('★★ cache_write_tokens=0 时不得输出 cacheWriteTokens 键（有 cached / 无 cached 两态）', async () => {
+      // 守卫 M13a / M20b：`> 0` 门改成 `>= 0` 或去掉门槛都会让 0 被输出。
+      for (const details of [
+        { cached_tokens: 800, cache_write_tokens: 0 },
+        { cache_write_tokens: 0 },
+      ]) {
+        const adapter = makeAdapter({
+          fetchImpl: async () => sseResponse(
+            `data: {"choices":[{"delta":{"content":"x"}}],"usage":{"prompt_tokens":1000,"completion_tokens":10,"prompt_tokens_details":${JSON.stringify(details)}}}\n\n`
+            + 'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n',
+          ),
+        })
+        const chunks = await collectChunks(adapter, {
+          model: 'deepseek-v4.1-flash',
+          messages: [{ role: 'user', content: 'hi' }],
+          signal: new AbortController().signal,
+        } as never)
+        const usage = chunks.find((chunk) => chunk.type === 'usage') as { usage: Record<string, unknown> } | undefined
+        expect(usage?.usage).not.toHaveProperty('cacheWriteTokens')
+        expect(usage?.usage).toMatchObject({
+          inputTokens: details.cached_tokens === undefined ? 1000 : 200,
+          outputTokens: 10,
+          totalTokens: 1010,
+        })
+      }
+    })
+
+    it('★★ cache_write_tokens 走 readCacheTokenCount：小数截断、负数忽略', async () => {
+      // 守卫 X10：直接用原始字段会让 5.9 变成 5.9、-3 把 input 反而加回去。
+      const collectUsageFor = async (write: number): Promise<Record<string, unknown> | undefined> => {
+        const adapter = makeAdapter({
+          fetchImpl: async () => sseResponse(
+            `data: {"choices":[{"delta":{"content":"x"}}],"usage":{"prompt_tokens":1000,"completion_tokens":10,"prompt_tokens_details":{"cached_tokens":800,"cache_write_tokens":${write}}}}\n\n`
+            + 'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n',
+          ),
+        })
+        const chunks = await collectChunks(adapter, {
+          model: 'deepseek-v4.1-flash',
+          messages: [{ role: 'user', content: 'hi' }],
+          signal: new AbortController().signal,
+        } as never)
+        const usage = chunks.find((chunk) => chunk.type === 'usage') as { usage: Record<string, unknown> } | undefined
+        return usage?.usage
+      }
+      expect(await collectUsageFor(5.9)).toEqual({
+        inputTokens: 195,
+        outputTokens: 10,
+        cacheReadTokens: 800,
+        cacheWriteTokens: 5,
+        totalTokens: 1010,
+      })
+      const negative = await collectUsageFor(-3)
+      expect(negative).toEqual({
+        inputTokens: 200,
+        outputTokens: 10,
+        cacheReadTokens: 800,
+        totalTokens: 1010,
+      })
+      expect(negative).not.toHaveProperty('cacheWriteTokens')
+    })
+
+    it('只有 write 没有 read 时仍读到 write 并扣除', async () => {
+      const adapter = makeAdapter({
+        fetchImpl: async () => sseResponse(
+          'data: {"choices":[{"delta":{"content":"x"}}],"usage":{"prompt_tokens":1000,"completion_tokens":10,"prompt_tokens_details":{"cache_write_tokens":5}}}\n\n'
+          + 'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n',
+        ),
+      })
+      const chunks = await collectChunks(adapter, {
+        model: 'deepseek-v4.1-flash',
+        messages: [{ role: 'user', content: 'hi' }],
+        signal: new AbortController().signal,
+      } as never)
+      const usage = chunks.find((chunk) => chunk.type === 'usage') as { usage: Record<string, unknown> } | undefined
+      expect(usage?.usage).toEqual({ inputTokens: 995, outputTokens: 10, cacheWriteTokens: 5, totalTokens: 1010 })
+      expect(usage?.usage).not.toHaveProperty('cacheReadTokens')
+    })
+
+    it('read + write > prompt 时 input 钳到 0', async () => {
+      const adapter = makeAdapter({
+        fetchImpl: async () => sseResponse(
+          'data: {"choices":[{"delta":{"content":"x"}}],"usage":{"prompt_tokens":100,"completion_tokens":10,"prompt_tokens_details":{"cached_tokens":80,"cache_write_tokens":50}}}\n\n'
+          + 'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n',
+        ),
+      })
+      const chunks = await collectChunks(adapter, {
+        model: 'deepseek-v4.1-flash',
+        messages: [{ role: 'user', content: 'hi' }],
+        signal: new AbortController().signal,
+      } as never)
+      const usage = chunks.find((chunk) => chunk.type === 'usage') as { usage: Record<string, unknown> } | undefined
+      expect(usage?.usage).toEqual({
+        inputTokens: 0,
+        outputTokens: 10,
+        cacheReadTokens: 80,
+        cacheWriteTokens: 50,
+        totalTokens: 140,
+      })
     })
 
     it('调用方显式给出的 maxTokens 优先于远端与兜底表', async () => {
@@ -2627,6 +2755,38 @@ describe('BuddyAdapter stream parsing', () => {
     })
     const chunks = await collectChunks(adapter, streamOptions)
     expect(chunks.at(-1)).toMatchObject({ type: 'finish', reason: { kind: 'max-tokens' } })
+  })
+
+  // 回归（用户报障「腾讯的渠道有时候会 chunk」）：SSE 被掐断在正文段，
+  // 既没有 `finish_reason` 也没有 `[DONE]`，且**一个工具调用都没有**。
+  // 旧收尾判据把「未收到 finish_reason」与「有工具调用」绑在一起
+  // （`finishReason === undefined && toolOrder.length > 0`），于是这种断流
+  // 被静默报成 `{kind:'stop'}` —— harness 认为模型正常答完，任务就此中断且无报错。
+  // 判据必须是「连接结束的方式」（与 `openai-compat.ts` 的 `truncatedStream` 同口径）。
+  it('reports max-tokens when the stream is cut after prose with no finish_reason and no [DONE]', async () => {
+    const adapter = makeAdapter({
+      fetchImpl: async () => sseResponse([
+        'data: {"choices":[{"delta":{"content":"让我验证一下："}}]}',
+        '',
+      ].join('\n')),
+    })
+    const chunks = await collectChunks(adapter, streamOptions)
+    expect(chunks.at(-1)).toMatchObject({ type: 'finish', reason: { kind: 'max-tokens' } })
+  })
+
+  // 反向对照：上游用 `[DONE]` 宣告结束（即使没给 finish_reason）属合法收尾，
+  // 不得被上面的判据误判成断流。
+  it('reports stop when the stream ends cleanly with [DONE] but no finish_reason', async () => {
+    const adapter = makeAdapter({
+      fetchImpl: async () => sseResponse([
+        'data: {"choices":[{"delta":{"content":"让我验证一下："}}]}',
+        '',
+        'data: [DONE]',
+        '',
+      ].join('\n')),
+    })
+    const chunks = await collectChunks(adapter, streamOptions)
+    expect(chunks.at(-1)).toMatchObject({ type: 'finish', reason: { kind: 'stop' } })
   })
 
   it('surfaces SSE-embedded errors as SERVER failures', async () => {
@@ -7211,6 +7371,27 @@ describe('BuddyAdapter 工具参数写坏（TOOL_ARGS_INVALID）', () => {
     const reason = await finishFor([
       toolFrame('compress', '{"content":"x"}'),
       frame({}, 'length'),
+    ])
+    expect(reason.kind).toBe('max-tokens')
+  })
+
+  it('★★ 合法收尾（[DONE]、无 finish_reason）下的坏 JSON ⇒ TOOL_ARGS_INVALID，不得误报 max-tokens', async () => {
+    // ⚠️ 截断判据必须看「连接结束方式」：这里连接**正常结束**，不是断流。
+    //    若把 upstreamTruncated 写成 `toolOrder.length > 0`，本格的坏参数会被
+    //    当成「上游截断」而退化成 max-tokens（UI 说「已达到输出 token 上限」）。
+    const reason = await finishFor([
+      frame({ reasoning_content: '先看文件' }),
+      toolFrame('compress', REAL_BAD_ARGS),
+      'data: [DONE]\n\n',
+    ])
+    expect(reason.kind).toBe('error')
+    expect(reason.failure.code).toBe('TOOL_ARGS_INVALID')
+  })
+
+  it('★ 不回归：同样没有 finish_reason 但连接被掐断（无 [DONE]）⇒ max-tokens', async () => {
+    const reason = await finishFor([
+      frame({ reasoning_content: '先看文件' }),
+      toolFrame('compress', REAL_BAD_ARGS),
     ])
     expect(reason.kind).toBe('max-tokens')
   })

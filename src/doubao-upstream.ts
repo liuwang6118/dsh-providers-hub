@@ -310,6 +310,7 @@ export interface DoubaoRemoteModel {
   readonly name: string
   /** 模式号：1 = 对话，3 = 工作任务。 */
   readonly modeId: string
+  readonly itemId?: number
   /** 倍率 / 活动标签（实测「0.65x」「限时优惠 0.01x」「小额免费」）。 */
   readonly tags: readonly string[]
   /**
@@ -364,8 +365,41 @@ function doubaoModeId(value: unknown): DoubaoModeId | undefined {
   return value === 1 || value === '1' ? '1' : value === 3 || value === '3' ? '3' : undefined
 }
 
+/**
+ * 菜单节点的模式号（GitHub #331，2026-12-27）。
+ *
+ * 上游**不只用 `mode_id` 标识菜单**：`menu_conf_v2` 里还有两种等价写法 ——
+ * `agent_mode === 1` 与 `default_conversation_mode === 'office'` 都表示**工作模式**。
+ * 旧实现只认 `mode_id` ⇒ 这类菜单下的模型拿不到 `menuMode`，于是退化成
+ * 「按 `default_mode` 猜」，在 chat/task 双入口时偏向对话模式（`'1'`）。
+ *
+ * ⚠️ `agent_mode` 这条**必须加形状守卫**：模型行本身也可能带 `agent_mode`，
+ * 把模型行误判成菜单节点会改变档位一致性比较的口径（引用项判定会连带受影响）。
+ * 菜单节点不含 `model_item_key`、也不含 `item_list`（那是 `model_list` 的字段）。
+ */
+function doubaoMenuModeOf(record: Record<string, unknown>): DoubaoModeId | undefined {
+  const direct = doubaoModeId(record.mode_id)
+  if (direct !== undefined) return direct
+  if (record.default_conversation_mode === 'office') return '3'
+  const agentMode = record.agent_mode
+  /**
+   * ⚠️ 判据只用「**不是模型行**」，**不要**再加 `item_list === undefined`
+   * （PR #332 的实测写法，2026-12-27）：工作菜单节点自身也可能带 `item_list`，
+   * 多加一条会让这类菜单认不出来、退回对话模式。
+   * 模型行一定带非空 `model_item_key`，这一条已足够把模型行排除在外。
+   */
+  const hasModelKey = (typeof record.model_item_key === 'string' || typeof record.model_item_key === 'number')
+    && record.model_item_key !== ''
+  if ((agentMode === 1 || agentMode === '1') && !hasModelKey) {
+    return '3'
+  }
+  return undefined
+}
+
 export function doubaoRemoteModels(payload: unknown): readonly DoubaoRemoteModel[] {
   type Appearance = {
+    readonly referenceOnly: boolean
+    readonly itemId: number | undefined
     readonly name: string
     readonly tags: readonly string[]
     readonly menuMode: DoubaoModeId | undefined
@@ -382,13 +416,21 @@ export function doubaoRemoteModels(payload: unknown): readonly DoubaoRemoteModel
     }
     if (typeof node !== 'object' || node === null) return
     const record = node as Record<string, unknown>
-    const mode = doubaoModeId(record.mode_id) ?? menuMode
+    const mode = doubaoMenuModeOf(record) ?? menuMode
     const enabled = typeof record.show_reasoning_effort === 'boolean' ? record.show_reasoning_effort : reasoningEnabled
     const key = record.model_item_key
     if ((typeof key === 'string' || typeof key === 'number') && key !== '') {
       const id = String(key)
       const rows = found.get(id) ?? []
+      const itemId = typeof record.item_id === 'number' || typeof record.item_id === 'string'
+        ? String(record.item_id) : ''
       rows.push({
+        // ⚠️ 白名单：上游给引用项加任何新字段（name/sort/tag_list…）会退回档位抑制（fail-closed）。
+        //    own keys 必须全部落在 { model_item_key, item_id } 内才算引用；多一个字段就被当作
+        //    完整声明、因无档位而参与一致性比较 ⇒ 整组档位被隐藏。方向安全（不会误报能力），
+        //    但上游一旦扩充引用项元数据，旧病（引用项无档位覆盖完整项）会复发，需同步改这里。
+        referenceOnly: Object.keys(record).every((field) => field === 'model_item_key' || field === 'item_id'),
+        itemId: /^\d+$/.test(itemId) && Number.isSafeInteger(Number(itemId)) ? Number(itemId) : undefined,
         name: typeof record.name === 'string' ? record.name.trim() : '',
         tags: doubaoTagList(record.tag_list),
         menuMode: mode,
@@ -407,24 +449,51 @@ export function doubaoRemoteModels(payload: unknown): readonly DoubaoRemoteModel
      * 多个候选取**首个有值的**（同一 key 的候选通常是同一模型的不同入口，
      * 窗口量一致；真不一致时取首个而不是最小值 —— 取最小会把可用容量压到最保守，
      * 反而让本可以用的长上下文模型被拒绝）。 */
-    const contextWindow = rows.find((row) => row.contextWindow !== undefined)?.contextWindow
     const menu = rows.filter((row) => row.menuMode !== undefined)
     const candidates = menu.length > 0 ? menu : rows
     const modeOf = (row: Appearance): DoubaoModeId => row.menuMode ?? row.defaultMode ?? '1'
-    const modes = new Set(candidates.filter((row) => row.menuMode !== undefined || row.defaultMode !== undefined).map(modeOf))
-    const defaults = new Set(candidates.flatMap((row) => row.defaultMode === undefined ? [] : [row.defaultMode]))
-    const preferred = defaults.size === 1 ? [...defaults][0] : undefined
-    // Prefer an unambiguous default present in the menu. On conflict, avoid task billing if chat exists.
-    const modeId = preferred !== undefined && modes.has(preferred) ? preferred : modes.has('1') || !modes.has('3') ? '1' : '3'
-    const chosen = candidates.filter((row) => modeOf(row) === modeId)
-    const reasoning = chosen[0]?.reasoning
+    /**
+     * ⚠️⚠️ **统一产出工作模式 `'3'`**（GitHub #331，2026-12-27）。
+     *
+     * 旧实现按「有唯一 `default_mode` 就用它，否则 chat 优先」推导 ——
+     * 于是同一个模型既在对话菜单又在工作菜单、而 `default_mode` 不唯一时，
+     * **一律落到对话模式 `'1'`**。这正是报障者说的「部分路径仍落到对话模式」。
+     * 请求路由（`mode_id` / `agent_mode` / `conversation_mode`）现在统一由
+     * `doubao-adapter.ts` 的 `buildDoubaoChatBody()` 发工作模式，这里必须同源，
+     * 否则目录展示的模式与实际请求不符。
+     *
+     * 档位与 `item_id` 仍**优先取工作模式行**（同一 key 在不同菜单下 item_id 不同）；
+     * 只有整个 key 完全没有工作模式行时才回落到对话行 —— 那是「只在对话菜单里存在」
+     * 的模型（如 `0` / `3`），保留它们真实的基础信息，而不是丢掉。
+     */
+    const modeId: DoubaoModeId = '3'
+    const taskRows = candidates.filter((row) => modeOf(row) === '3')
+    const chosen = taskRows.length > 0
+      ? taskRows
+      : candidates.filter((row) => modeOf(row) === '1').length > 0
+        ? candidates.filter((row) => modeOf(row) === '1')
+        : candidates
+    /**
+     * ⚠️ 窗口量**先看选中的行**，再退到全部行（采纳 PR #332 的修正）：
+     * 同一 key 在对话菜单与工作菜单下的 `total_window_size` 可能不同，
+     * 先取 `rows` 会让「没被选中的那套菜单」的窗口压过真实路由的窗口。
+     */
+    const contextWindow = chosen.find((row) => row.contextWindow !== undefined)?.contextWindow
+      ?? rows.find((row) => row.contextWindow !== undefined)?.contextWindow
+    const ids = new Set(chosen.flatMap(row => row.itemId === undefined ? [] : [row.itemId]))
+    const itemId = ids.size === 1 ? [...ids][0] : undefined
+    const declarations = chosen.filter((row) => !row.referenceOnly)
+    const reasoning = declarations[0]?.reasoning
     // Conflicting descriptions of the same route are not a reliable capability declaration.
-    const sameEfforts = reasoning !== undefined && chosen.every((row) => JSON.stringify(row.reasoning) === JSON.stringify(reasoning))
+    // ⚠️ JSON.stringify 比较对 key 顺序敏感：同一份内容 key 顺序不同也会按「冲突」处理
+    //    ⇒ 隐藏整组档位。这是保守方向（宁可少公开，不误报能力），保持现状，不要改成引用比较或排序归一化。
+    const sameEfforts = reasoning !== undefined && declarations.every((row) => JSON.stringify(row.reasoning) === JSON.stringify(reasoning))
     const display = [...chosen, ...rows]
     return {
       key,
       name: display.find((row) => row.name.length > 0)?.name ?? key,
       modeId,
+      ...(itemId === undefined ? {} : { itemId }),
       tags: display.find((row) => row.tags.length > 0)?.tags ?? [],
       ...(sameEfforts ? { reasoning } : {}),
       ...(contextWindow === undefined ? {} : { contextWindow }),

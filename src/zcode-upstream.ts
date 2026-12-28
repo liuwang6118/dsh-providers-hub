@@ -485,10 +485,15 @@ export interface ZcodeBalanceResult {
    * 同一账号 `balances` 返回 0 个桶、`preview` 返回 `…start-plan-trust-1003`。
    * 只读 `buckets` 会让面板显示 0，而用户实际能领 1 亿 tokens。
    *
-   * ⚠ 取不到时是**空数组**（不 undefined）：preview 失败属降级，
-   * 绝不能让它影响 `remaining`/`total` 本身。
+   * ⚠ 取不到时是**空数组**（不 undefined）；失败原因另记在
+   * {@link ZcodeBalanceResult.previewError} 里 —— 绝不改写
+   * `remaining`/`total` 本身，但也**不能把失败伪装成「没有可领」**。
    */
   claimablePlans: ZcodeClaimablePlanSummary[]
+  /** 上游既无可用额度桶、也无待生效计划，且 `balances`/`plans` 都确认是空（正常空额度）。 */
+  emptyQuota?: true
+  /** `preview` 查询失败的原因（缺 `data` / 业务码非 0 / 结构异常 / 非 2xx）。 */
+  previewError?: string
   /**
    * ★★ **已领取、但还没到生效时刻**的计划（实测 2026-10-23）。
    *
@@ -688,8 +693,9 @@ export async function fetchZcodeBalance(
   } catch {
     return undefined
   }
-  const data = parsed.data
-  if (data === undefined) return undefined
+  const data = parsed?.data
+  if (parsed?.code !== undefined && parsed.code !== 0 && parsed.code !== '0') return undefined
+  if (!data || typeof data !== 'object') return undefined
   if (typeof data.displayMode === 'string' && data.displayMode === 'enterprise') {
     // ⚠ 企业版**不下发额度数字**，也就没有可领活动 ⇒ 不发 preview 请求。
     return { enterprise: true, buckets: [], remaining: 0, total: 0, claimablePlans: [], pendingPlans: [] }
@@ -731,13 +737,22 @@ export async function fetchZcodeBalance(
     if (exp !== undefined && (expiresAt === undefined || exp < expiresAt)) expiresAt = exp
   }
 
+  /**
+   * 余额接口**明确**给出 `balances: []` 与 `plans: []`（两个空数组）才有 `emptyQuota`；
+   * 也只有这时，preview 的「数字 code 0 + data 缺席」才按「没有可领取计划」兼容。
+   * 「不折算成余额 0、不据此判定已签到」—— 只影响展示。
+   */
+  const emptyArrays = Array.isArray(data.balances) && data.balances.length === 0 &&
+    Array.isArray(data.plans) && data.plans.length === 0
+  const preview = await fetchClaimablePlans(credential, fetchImpl, { tolerateMissingData: emptyArrays })
   return {
     buckets,
     remaining,
     total,
     expiresAt,
     planName: buckets[0]?.showName,
-    claimablePlans: await fetchClaimablePlans(credential, fetchImpl),
+    ...preview,
+    ...(emptyArrays ? { emptyQuota: true as const } : {}),
     pendingPlans: pendingPlansOf(data.plans),
   }
 }
@@ -824,8 +839,9 @@ export interface ZcodeClaimablePlanSummary {
  * ⇒ **每日赠送的 start-plan 额度不在 `balances` 桶里**，只在 `plans` 里。
  * 只读 `balances` ⇒ 面板显示 0，而用户实际能领 1 亿 tokens。
  *
- * ⚠ **失败一律降级为空数组**，绝不影响 `balance` 本身 ——
- *   余额是主体，preview 是补充。
+ * ⚠ **失败不改写 `remaining`/`total`**：余额是主体，preview 是补充；
+ *   但 preview 的失败原因保留在 `previewError` 里（issue #285：业务码非 0、
+ *   字段缺失、鉴权失败与网络异常都要按错误暴露，**绝不能伪装成空列表**）。
  *
  * ⚠ 走**同一个** `preview` 端点与 `fetchZcodeClaimablePlans` 一致；
  *   这里只是不解析成领取结果、只留展示要的三个字段（少一次字段耦合）。
@@ -833,18 +849,10 @@ export interface ZcodeClaimablePlanSummary {
 async function fetchClaimablePlans(
   credential: ZcodeCredential,
   fetchImpl: typeof fetch,
-): Promise<ZcodeClaimablePlanSummary[]> {
+  options: { tolerateMissingData?: boolean } = {},
+): Promise<Pick<ZcodeBalanceResult, 'claimablePlans' | 'previewError'>> {
   try {
-    const appVersion = zcodeCredentialAppVersion(credential)
-    const response = await fetchWithTimeout(
-      fetchImpl,
-      `${ZCODE_BILLING_PREVIEW_URL}?app_version=${encodeURIComponent(appVersion)}&platform=win32`,
-      { method: 'GET', headers: buildZcodeHeaders(credential, { json: false, appVersion }) },
-      15_000,
-    )
-    if (!response.ok) return []
-    const parsed = await response.json() as { data?: { plans?: unknown } }
-    const raw = Array.isArray(parsed.data?.plans) ? parsed.data.plans : []
+    const raw = await readZcodePreview(credential, fetchImpl, 15_000)
     const out: ZcodeClaimablePlanSummary[] = []
     for (const item of raw as Array<Record<string, unknown>>) {
       if (typeof item !== 'object' || item === null) continue
@@ -856,10 +864,57 @@ async function fetchClaimablePlans(
         ...(typeof item['amount'] === 'number' ? { amount: item['amount'] } : {}),
       })
     }
-    return out
-  } catch {
-    return []
+    return { claimablePlans: out }
+  } catch (error) {
+    /**
+     * ★ 窄范围兼容（2026-12-22 真机实测，PR #286 评论 7949375464）：
+     * 官方 ZCode 4.2.1 在**没有可领取计划**时，`/billing/preview` 返回
+     * HTTP 200 + 数字 `code: 0`，**整个 `data` 字段缺席**（响应只有 code/msg/logid）。
+     * 上一轮 F1 把「缺 data」一律当错误 ⇒ 余额接口已经明确 `balances: [] + plans: []`
+     * 的空额度账号被 `previewError` 覆盖，又显示成「可领取计划返回异常」。
+     *
+     * 只在**余额展示路径**、且余额已给出两个空数组（`tolerateMissingData`）时，
+     * 把「数字 code 0 + data 缺席」当成「没有可领取计划」。其它形态
+     * （`data: {}` / `data: null` / `plans` 类型异常 / `code: '0'` 字符串 / 401 / 业务失败）
+     * 仍是错误；签到路径 `fetchZcodeClaimablePlans` 不走这个宽容分支（严格校验）。
+     */
+    if (options.tolerateMissingData === true && error instanceof ZcodePreviewMissingDataError) {
+      return { claimablePlans: [] }
+    }
+    return { claimablePlans: [], previewError: error instanceof ZcodePreviewError ? error.message : '可领取计划查询失败，请稍后重试' }
   }
+}
+
+class ZcodePreviewError extends Error {}
+/** `code: 0`（数字）+ `data` 整个缺席 —— 只在余额展示路径的窄范围兼容里可视为「无计划」。 */
+class ZcodePreviewMissingDataError extends ZcodePreviewError {}
+
+async function readZcodePreview(credential: ZcodeCredential, fetchImpl: typeof fetch, timeout: number): Promise<unknown[]> {
+  const appVersion = zcodeCredentialAppVersion(credential)
+  const url = `${ZCODE_BILLING_PREVIEW_URL}?app_version=${encodeURIComponent(appVersion)}&platform=win32`
+  const response = await fetchWithTimeout(fetchImpl, url, {
+    method: 'GET',
+    redirect: 'error',
+    headers: buildZcodeHeaders(credential, { json: false, appVersion, authorization: `Bearer ${credential.zcode_jwt}` }),
+  }, timeout)
+  if (!response.ok) throw new ZcodePreviewError(`可领取计划查询失败（HTTP ${response.status}）`)
+  const parsed = await response.json() as { code?: unknown; data?: { plans?: unknown } }
+  const success = parsed?.code === 0 || parsed?.code === '0'
+  /**
+   * `data` 整个缺席：**上一轮 F1 统一当错误**。2026-12-22 真机实测（PR #286 评论
+   * 7949375464）：官方 ZCode 4.2.1 的 preview 成功响应**本来就没有 `data`**
+   * （只有 code/msg/logid，`code: 0` 为数字）—— 所以拆出一个专用错误类型，
+   * 让余额展示路径在「余额已确认空额度」时把它当「没有可领取计划」。
+   * 签到路径与其它调用方拿到的仍是 `ZcodePreviewError`（严格）。
+   */
+  if (success && parsed?.data === undefined) {
+    if (parsed?.code === 0) throw new ZcodePreviewMissingDataError('可领取计划返回异常，请稍后重试')
+    throw new ZcodePreviewError('可领取计划返回异常，请稍后重试')
+  }
+  if ((!success && parsed?.code !== undefined) || !Array.isArray(parsed?.data?.plans)) {
+    throw new ZcodePreviewError('可领取计划返回异常，请稍后重试')
+  }
+  return parsed.data.plans
 }
 
 /**
@@ -898,20 +953,7 @@ export async function fetchZcodeClaimablePlans(
   credential: ZcodeCredential,
   fetchImpl: typeof fetch = fetch,
 ): Promise<readonly ZcodeClaimablePlan[]> {
-  const appVersion = zcodeCredentialAppVersion(credential)
-  const url = `${ZCODE_BILLING_PREVIEW_URL}?app_version=${encodeURIComponent(appVersion)}&platform=win32`
-  const response = await fetchWithTimeout(fetchImpl, url, {
-    method: 'GET',
-    headers: buildZcodeHeaders(credential, { json: false, appVersion }),
-  }, 25_000)
-  if (!response.ok) return []
-  let parsed: { data?: { plans?: unknown } }
-  try {
-    parsed = await response.json() as typeof parsed
-  } catch {
-    return []
-  }
-  const raw = Array.isArray(parsed.data?.plans) ? parsed.data.plans : []
+  const raw = await readZcodePreview(credential, fetchImpl, 25_000)
   const plans: ZcodeClaimablePlan[] = []
   for (const item of raw) {
     if (typeof item !== 'object' || item === null) continue

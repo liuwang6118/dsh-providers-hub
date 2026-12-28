@@ -721,6 +721,8 @@ const BALANCE_PATH_OF: Readonly<Record<string, string>> = {
   autoclawintl: '/agent-assetmgr/api/v2/wallets',
   // ⚠️ 超级麦吉（Magicrew，2026-10-29）：`GET /api/v1/model-gateway/tokens`（`MAGICREW_POINTS_PATH`）。
   magicrew: '/api/v1/quota/points/total',
+  qwenwork: '/api/v1/adapter/user/wallets',
+  qwenworkintl: '/api/v1/adapter/user/wallets',
   // ⚠️ **MagiCrew 国际版**（2026-11-01）：同一个 Go 服务的另一个数据面，
   //    路径**逐字符相同**（只有 host 不同：`magic-service.magicrew.ai`）。
   //    ⚠️ 两站必须各登记一项 —— 漏了会让国际站的行为覆盖静默降到零。
@@ -946,6 +948,29 @@ describe('★★ MonkeyCode 两站的余额打到各自的 host（国际站串�
   })
 })
 
+
+describe('★★ 千问办公两站余额打到各自的 gateway host（国际站串号守卫）', () => {
+  it.each([
+    { provider: 'qwenwork', expectedBase: 'https://gateway.qwenwork.cn' },
+    { provider: 'qwenworkintl', expectedBase: 'https://gateway.qwenwork.ai' },
+  ])('$provider 的钱包请求打到 $expectedBase', async ({ provider, expectedBase }) => {
+    const ref = `${provider.toUpperCase()}_ACCOUNT_SPEC`
+    const { call, pool, credentials } = makeRpc()
+    await seed(pool, provider, `${provider}-1`, ref)
+    await credentials.set(ref, JSON.stringify({ access_token: 'test-access-token', refresh_token: 'RT_SPEC', expires_at: Date.now() + 3600_000 }))
+
+    const seen: string[] = []
+    vi.stubGlobal('fetch', async (input: string | URL | Request) => {
+      seen.push(String(input))
+      return new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } })
+    })
+
+    const result = await call('credits.balances', { provider })
+    expect(result.ok).toBe(true)
+    expect(seen.some((u) => u.startsWith(expectedBase + '/api/v1/adapter/user/wallets')), `期望打到 ${expectedBase}，实际：${seen.join(', ')}`).toBe(true)
+  })
+})
+
 describe('★★ 生产积分表的内容（源码文本断言的行为替代）', () => {
   it('★ 表里的渠道集合 === registry 里有余额能力、且非特例的渠道', () => {
     // ⚠️ 特例是**形态不匹配**的两类（见 `provider-credits.ts` 文件头）：
@@ -990,7 +1015,7 @@ describe('★★ 生产积分表的内容（源码文本断言的行为替代）
     //    `{apiRoot}/api/v2/subscription/credits-balance`（**不在 `/v1` 下**、
     //    信封 `code` 是字符串 `"000000"`），两站同一路径、不同 host。
     // DevEco Code 加入 credits.balance（2026-12-13）：30 → 31。
-    expect(expected.length).toBe(31)
+    expect(expected.length).toBe(33)
     // ⚠️ **关键集合判据必须对「生产真正调用的那种形态」也成立**（2026-10-08 复审 C1）：
     //    上面那次是 `createProviderCredits()`（无 deps），而端点与 `index.ts` 调的
     //    都是 `createProviderCredits({ loomy, raccoon, zcode })`。deps 只应影响**实现**，
@@ -1030,7 +1055,7 @@ describe('★★ 生产积分表的内容（源码文本断言的行为替代）
     }
   })
 
-  it('★ fetchStatus 只登记在**真有**同构状态端点的渠道上（buddy 系 + minimax 两站）', () => {
+  it('★ fetchStatus 只登记在**真有**同构状态端点的渠道上（buddy 系 + minimax 两站 + 千问双站）', () => {
     // ⚠️ 写死这几家是**有意**的：其余渠道（codearts / lobsterai / trae / cline /
     //    loomy）**没有**与 `CheckinStatus` 同构的状态端点 —— 给它们补一个
     //    `fetchStatus` 会让 `credits.status` 从「如实 null」变成「臆造
@@ -1038,12 +1063,15 @@ describe('★★ 生产积分表的内容（源码文本断言的行为替代）
     //    的假数据。故本清单变更时必须人工复核。
     // ⚠️ 2026-10-15：minimaxintl 与 `minimax` **共用同一个状态端点形状**
     //    （只差主机），故它同样登记（漏了它 ⇒ 国际站面板的签到状态恒 null）。
+    // ⚠️ 2026-12-26（Task 5）：qwenwork / qwenworkintl 新增只读 `fetchStatus`，
+    //    内部走 `createQwenworkTaskCheckin(...).status()` 精确统计今日任务完成数
+    //    （绝不发 POST），失败返回 null 让骨架回退 claim 兜底。
     const table = createProviderCredits()
     const withStatus = Object.entries(table)
       .filter(([, impl]) => impl.fetchStatus !== undefined)
       .map(([id]) => id)
       .sort()
-    expect(withStatus).toEqual(['buddy', 'minimax', 'minimaxintl', 'workbuddy'])
+    expect(withStatus).toEqual(['buddy', 'minimax', 'minimaxintl', 'qwenwork', 'qwenworkintl', 'workbuddy'])
   })
 
   it('★ 余额查询优先走**传入的 auth 实例**（它可能带注入的 fetchImpl）', async () => {

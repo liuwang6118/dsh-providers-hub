@@ -2999,3 +2999,73 @@ Issue #45 第 2 点建议「连续 N 次 3012 后熔断该账号」。**不做**
 
 **回归**：`tests/unit/auto-checkin.spec.ts` 新增「ZCode 自动签到（opt-in，默认关）」
 与「ZCode opt-in 的 sanitize 语义」两组共 10 条，加上面 6 条接线守卫。
+
+
+## PR #286 双审补齐：preview 错误口径 / claimAll 容错 / 共享缓存承载 note（2026-12-22）
+
+**口径（issue #285）**：`billing/preview` 的鉴权失败（HTTP 401/429 等非 2xx）、
+业务码非 0、字段缺失（`{code:0}` 缺 `data`、`data.plans` 非数组）与网络异常
+**一律按错误暴露**（`fetchZcodeClaimablePlans` 抛 `ZcodePreviewError`），
+**绝不伪装成空列表**；`code:'0'` 字符串业务码仍算成功。
+
+**两条设计取舍（F8，刻意保留并记录）**：
+
+1. **余额优先，预览为补充**：`fetchZcodeBalance` 把 preview 的失败收进
+   `previewError`，不改写 `remaining`/`total`；`provider-credits` 只在
+   `buildZcodeBalance(result) === null`（既无余额桶也无待生效计划）时才看
+   `previewError`。也就是说**有余额桶时 preview 错误被静默忽略** —— 余额本身
+   有效、没有被伪装成空列表，用户仍有可用读数；此时显示错误反而会盖住有效余额。
+2. **marketing 非空时 preview 401 被吞**：`fetchAllClaimablePlans` 在 preview
+   抛错后仍尝试 `fetchZcodeMarketingPlans`；marketing 非空 ⇒ 只返 marketing
+   plans（不抛）。issue 的硬要求针对「不伪装成空列表」，而营销回退返回的是
+   非空可领计划，不是空列表；marketing 也为空时原样 rethrow 预览错误。
+
+**claimAll 逐账号容错（F2）**：ZCode 特例循环把 `credentials.resolve` 与
+`claimDailyFor` 罩进 per-account try/catch，异常只产该账号
+`{kind:'failed', code:-1, message}` 并 `logger.warn`，继续下一个账号
+（一个账号 preview 401 不再让整个 `credits.claimAll` reject、其余结果全丢）。
+
+**共享余额缓存承载 `extra`（F3）**：`BalanceReading`/`StaleBalanceReading`/
+`CachedCreditBalance` 增加可选 `extra`；`fetchBalanceReading` 经
+`balanceReadingFromDetailed` 把「`balance:null` + 无 error + extra」包装成
+`BalanceFetchValue(null, extra)`（确定结论，不是失败）。于是：非 force 在
+TTL 内命中 ⇒ 0 上游且 note 仍在；`force` 回源仍拿到 note；
+`collectCreditBalances` 命中缓存时还原 `extra`，带 `zcodeQuotaNote` 的
+空额度行不再被改写成「余额查询失败」。磁盘缓存版本升到 2（`extra` 参与内容指纹）。
+
+**客户端**：`CreditBalanceRow` / `AccountCard` 透传 `credits.extra.zcodeQuotaNote`；
+`UsageBadgeActive` 逐账号 `dim-jh-badgeValue` 在 `balance:null` 且
+「有 note 且无 error」⇒ `data-tone="muted"` + 文案/tooltip=note，
+error 有值 ⇒ `warn` + error；`jet-hub-styles.js` 补
+`.dim-jh-badgeValue[data-tone="muted"]` 规则。
+
+### 2026-12-22 追加：`data` 缺席的窄范围兼容（真机实测；PR #286 评论 7949375464）
+
+**实测**（@angel12538，官方 ZCode 4.2.1）：`GET /billing/preview` 带 Bearer 后
+HTTP 200，响应**只有 `code` / `msg` / `logid`**（`msg`、`logid` 为字符串），
+`code` 是**数字 0**，**整个 `data` 字段缺席**。`app_version=3.14.3` 与 `4.0.0`
+两次都如此。**有套餐（2 个额度桶）与无套餐（`balances`/`plans` 两个空数组）两个账号
+都省略 `data`** ⇒「缺 `data`」不能单独判断有没有套餐，也不能一律当成功。
+
+上一轮 F1 把 `{code:0}` 缺 `data` 一律当 `ZcodePreviewError`：对**空额度**账号
+`previewError` 会盖掉余额接口已经确认的 `balances: [] + plans: []`，把 #285 的
+症状又打回来（显示「可领取计划返回异常」）。
+
+**定案（窄范围，仅在余额展示路径）**：
+
+- `fetchZcodeBalance` 里，当 `data.balances` 与 `data.plans` **都是空数组**
+  （`emptyQuota` 成立）**且** preview 为 HTTP 200、**数字** `code === 0`、**整个
+  `data` 缺席** ⇒ 视为「没有可领取计划」：`claimablePlans: []`，**不设 `previewError`**
+  ⇒ 面板走 `zcodeQuotaNote`「暂无可用额度，可在 ZCode 查看编程套餐」。
+- **不折算成余额 0，也不据此判定已签到**：`emptyQuota` 仍只由余额接口的两个空数组
+  决定；`fetchZcodeClaimablePlans`（签到路径）**保持严格校验**，缺 `data` 照抛。
+- 仍报错的形态：`data: {}`、`data: null`、`data.plans` 非数组、**字符串** `code:'0'`
+  + 缺 `data`、401、业务码非 0、网络异常。
+- 实现：`ZcodePreviewMissingDataError extends ZcodePreviewError` 只在「数字 0 +
+  `data` 缺席」时抛；`fetchClaimablePlans(cred, fetchImpl, { tolerateMissingData: emptyArrays })`
+  仅在该异常 + 该 flag 为 true 时吞掉。
+- ⚠ 样本只支持「这个账号的显示判断」，不可推广成「所有缺 `data` 的响应都没有可领计划」；
+  有套餐账号缺 `data` 时仍显示它的桶（`previewError` 被「余额优先」规则忽略）。
+- 守卫：`tests/unit/zcode-preview-errors.spec.ts` 新增 5 条（兼容路径 / 有桶仍记
+  `previewError` / 字符串 `code` 不兼容 / `data:{}` 与 `data:null` 仍报错 /
+  签到路径仍抛）。

@@ -98,6 +98,10 @@ import { fetchAccioBalanceDetailed } from './accio-credits.js'
 // ⚠️ AgnesCode（2026-11-19）：订阅积分池（两个标量桶，无逐笔日期）。
 import { fetchAgnescodeBalanceDetailed } from './agnescode-credits.js'
 import { AGNESCODE, AGNESCODE_INTL } from './agnescode-product.js'
+import { QWENWORK, QWENWORKINTL } from './qwenwork-product.js'
+import { fetchQwenworkBalanceDetailed } from './qwenwork-credits.js'
+import { createQwenworkTaskCheckin } from './qwenwork-tasks.js'
+import type { QwenworkCredential } from './qwenwork.js'
 import { fetchTodayBalanceDetailed } from './today-credits.js'
 import { TODAY, TODAY_INTL } from './today-product.js'
 import { fetchAstudioBalanceDetailed, claimDaily } from './astudio-credits.js'
@@ -105,7 +109,7 @@ import { fetchAstudioBalanceDetailed, claimDaily } from './astudio-credits.js'
 import { claimDoubaoDailyCheckin, fetchDoubaoBalanceDetailed } from './doubao-credits.js'
 import type { DoubaoCredential } from './doubao.js'
 import { fetchAutoclawBalanceDetailed, claimAutoclawDailyQuota } from './autoclaw-credits.js'
-import { AUTOCLAW_INTL } from './autoclaw-product.js'
+import { AUTOCLAW, AUTOCLAW_INTL } from './autoclaw-product.js'
 import { fetchTraeCreditBalance, claimTraeDailyCheckin, fetchTraeCheckinStatus } from './trae-credits.js'
 import { collectBuddyGrowth } from './buddy-growth.js'
 import { keepWorkBuddyIntlActivity } from './workbuddy-intl-activity.js'
@@ -192,16 +196,6 @@ export interface ProviderCreditsDeps {
    * 里的常量会让「缓存过期后拿到新版本」失效 —— 而它是签到接口的**必填** query 参数。
    */
   readonly lobsteraiClientVersion?: () => Promise<string>
-  /**
-   * MiniMax **国际站**绕地理分流用的 `X-Forwarded-For` 值（issue IKMEVG）。
-   *
-   * ⚠️ 必须**惰性**读（`() => pool.minimaxXff()`），不能注册时固化成字符串：
-   * 用户随时可能在面板里改这个设置，固化会让「改了却不生效」变成静默失效。
-   *
-   * ⚠️ 省略等价于「不附头」（与修复前行为逐字节一致）。**只对
-   * `minimaxintl` 生效** —— 判据在 `minimaxHeadersFor` 里按 product id 分流。
-   */
-  readonly minimaxXff?: () => string | undefined
   /**
    * Gemini 的**按账号 fetcher**（Gitee issue IKLTZ2）。
    *
@@ -760,8 +754,11 @@ export function createProviderCredits(
      *    与 raccoon 同形。给它一句文案反而会让面板多出一个永远点不动的入口。
      */
     autoclaw: {
-      fetchBalanceDetailed: async (credential) =>
-        await fetchAutoclawBalanceDetailed(credential as AutoclawCredential),
+      fetchBalanceDetailed: async (credential, call) =>
+        await fetchAutoclawBalanceDetailed(credential as AutoclawCredential, {
+          fetcher: getChannelFetcher(AUTOCLAW.id, call?.accountId ?? ''),
+          ...(call?.accountId === undefined ? {} : { accountId: call.accountId }),
+        }),
       /**
        * ⚠️ **必须把 `call.warn` 与 `call.persistCredential` 透传下去**
        * （2026-10-27 Gitee PR #153 审计 P0/P1-3）：
@@ -775,6 +772,8 @@ export function createProviderCredits(
        */
       claim: (credential, entry, call) =>
         claimAutoclawDailyQuota(credential as AutoclawCredential, {
+          fetcher: getChannelFetcher(AUTOCLAW.id, entry?.id ?? call?.accountId ?? ''),
+          ...(entry?.id !== undefined ? { accountId: entry.id } : {}),
           warn: (message) => call?.warn(message),
           ...call?.persistCredential === undefined
             ? {}
@@ -800,15 +799,21 @@ export function createProviderCredits(
      * 两个批次包（`AutoClaw Weekly Perks` 3000 / `New-user credits` 10000）。
      */
     autoclawintl: {
-      fetchBalanceDetailed: async (credential) =>
+      fetchBalanceDetailed: async (credential, call) =>
         await fetchAutoclawBalanceDetailed(
           credential as AutoclawCredential,
-          { product: AUTOCLAW_INTL },
+          {
+            product: AUTOCLAW_INTL,
+            fetcher: getChannelFetcher(AUTOCLAW_INTL.id, call?.accountId ?? ''),
+            ...(call?.accountId === undefined ? {} : { accountId: call.accountId }),
+          },
         ),
       /** 与 `autoclaw` 同形（含 `warn` / `persistCredential` 透传），只差产品基址。 */
       claim: (credential, entry, call) =>
         claimAutoclawDailyQuota(credential as AutoclawCredential, {
           product: AUTOCLAW_INTL,
+          fetcher: getChannelFetcher(AUTOCLAW_INTL.id, entry?.id ?? call?.accountId ?? ''),
+          ...(entry?.id !== undefined ? { accountId: entry.id } : {}),
           warn: (message) => call?.warn(message),
           ...call?.persistCredential === undefined
             ? {}
@@ -911,6 +916,13 @@ export function createProviderCredits(
         // ⚠️ `null` = 上游既没下发额度桶、也没有待生效计划 ⇒ 如实说「查不到」，
         //    绝不显示成 0（见 `buildZcodeBalance` 尾部注释）。
         if (built === null) {
+          if (result.previewError) return fail(result.previewError)
+          if (result.claimablePlans?.length) {
+            return { balance: null, extra: { zcodeQuotaNote: `有 ${result.claimablePlans.length} 个待领取计划，领取后刷新额度` } }
+          }
+          if (result.emptyQuota) {
+            return { balance: null, extra: { zcodeQuotaNote: '暂无可用额度，可在 ZCode 查看编程套餐' } }
+          }
           return fail('上游未下发任何额度信息（既无可用额度桶，也无待生效计划）—— 这不等于额度为 0，请在 ZCode 客户端核对')
         }
         return ok(built)
@@ -995,14 +1007,6 @@ export function createProviderCredits(
      * `tests/e2e/minimaxintl-probe.e2e.spec.ts`）。**未验证的只有兜底模型表**
      * （与国内站共用同一份，仅远端失败时兜底）。
      *
-     * ⚠️ **`X-Forwarded-For` 必须传**（issue IKMEVG，2026-10-17 真机实测）：
-     * `agent.minimax.io` 按**出口 IP 国别**把中国大陆来源 307 到中国站，而
-     * 跟到中国站后国际站 token 只会得到 `401 invalid access token`
-     *（与「凭据失效」逐字同形）。用户可在面板里填一个海外 IP 绕开这个分流；
-     * 不填则行为与修复前完全一致（不附该头）。
-     *
-     * ⚠️ 每次调用**现读** `deps.minimaxXff()`（用户随时可能改设置）。
-     *
      * ⚠️⚠️ **三个入口都必须走该账号的出口**（PR !145 审计 P0 修法，真实缺陷）：
      * PR !145 只把按账号 fetcher 接进了 `BuddyBalanceSelector`（**选号器**），
      * 而**积分面板**走的是本文件的三个入口 —— 它们当时仍传 `undefined`
@@ -1033,7 +1037,6 @@ export function createProviderCredits(
           credential as MinimaxCredential,
           minimaxIntlFetcher(call?.accountId),
           MINIMAX_INTL,
-          deps.minimaxXff?.(),
         )
         return { balance, ...error === undefined ? {} : { error } }
       },
@@ -1048,7 +1051,6 @@ export function createProviderCredits(
           credential as MinimaxCredential,
           undefined,
           MINIMAX_INTL,
-          deps.minimaxXff?.(),
         ),
       // 预检与幂等理由同中国版（见上）。
       //
@@ -1062,7 +1064,6 @@ export function createProviderCredits(
           credential as MinimaxCredential,
           minimaxIntlFetcher(entry.id),
           MINIMAX_INTL,
-          deps.minimaxXff?.(),
         ),
     },
 
@@ -1471,15 +1472,93 @@ export function createProviderCredits(
         ),
     },
     /**
-     * AgnesCode 国内站（2026-11-19，本 fork 独有）。
-     *
-     * ⚠️ 两站**必须是两条 entry**（与 monkeycode / minimax 同纪律）：
-     *    `createProviderCredits` 是**按 provider id 显式登记**的表，
-     *    只写一条会让另一站的积分行恒「无余额实现」（面板显示查询失败）。
-     *    实现完全共用，只在 `product` 上分叉。
-     *
-     * ⚠️ 没有 `claim`：本家**没有**签到接口（未取证到，不凭空接一个）。
+     * 千问办公（国内站 qwenwork + 国际站 qwenworkintl，两条独立 entry）。
+     * 余额走三档钱包折算，每日签到走任务中心 EXECUTION 任务（只读预检 + claim）。
      */
+    qwenwork: {
+      fetchBalanceDetailed: async (credential, call) => {
+        const r = await fetchQwenworkBalanceDetailed(
+          QWENWORK,
+          credential as QwenworkCredential,
+          getChannelFetcher(QWENWORK.id, call?.accountId ?? ''),
+          call?.accountId,
+        )
+        return r.balance === null ? fail(r.error ?? '余额查询失败') : ok(r.balance)
+      },
+      // 已提供只读 `fetchStatus` 预检今日额度（内部走 `status()`，绝不发 POST）；
+      // 预检失败返回 null 时骨架自动回退内部 claim 判断。
+      fetchStatus: async (credential, call) => {
+        try {
+          const prog = await createQwenworkTaskCheckin(
+            QWENWORK,
+            getChannelFetcher(QWENWORK.id, call?.accountId ?? ''),
+          ).status(credential as QwenworkCredential, { accountId: call?.accountId })
+          return {
+            active: prog.active,
+            todayCheckedIn: prog.coversToday,
+            streakDays: 0,
+            dailyCredit: 0,
+            todayCredit: 0,
+            isStreakDay: false,
+            totalCredits: 0,
+            checkinDates: [],
+            activityName: '千问办公每日任务',
+            themeName: '',
+            endTime: '',
+          }
+        } catch {
+          // 预检是只读增强，失败必须返回 null 让骨架继续走 claim 兜底；
+          // 若让 fetchStatus 抛错，外层 catch 会把账号直接判为 failed 而不签到。
+          return null
+        }
+      },
+      claim: (credential, entry) =>
+        createQwenworkTaskCheckin(QWENWORK, getChannelFetcher(QWENWORK.id, entry.id)).claim(
+          credential as QwenworkCredential,
+        ),
+      precheckStatus: true,
+    },
+    qwenworkintl: {
+      fetchBalanceDetailed: async (credential, call) => {
+        const r = await fetchQwenworkBalanceDetailed(
+          QWENWORKINTL,
+          credential as QwenworkCredential,
+          getChannelFetcher(QWENWORKINTL.id, call?.accountId ?? ''),
+          call?.accountId,
+        )
+        return r.balance === null ? fail(r.error ?? '余额查询失败') : ok(r.balance)
+      },
+      // 同国内站：只读 `fetchStatus` 预检今日额度；失败返回 null 时骨架回退内部 claim 判断。
+      fetchStatus: async (credential, call) => {
+        try {
+          const prog = await createQwenworkTaskCheckin(
+            QWENWORKINTL,
+            getChannelFetcher(QWENWORKINTL.id, call?.accountId ?? ''),
+          ).status(credential as QwenworkCredential, { accountId: call?.accountId })
+          return {
+            active: prog.active,
+            todayCheckedIn: prog.coversToday,
+            streakDays: 0,
+            dailyCredit: 0,
+            todayCredit: 0,
+            isStreakDay: false,
+            totalCredits: 0,
+            checkinDates: [],
+            activityName: '千问办公每日任务',
+            themeName: '',
+            endTime: '',
+          }
+        } catch {
+          // 预检失败返回 null（绝不抛出），让骨架继续走 claim 兜底。
+          return null
+        }
+      },
+      claim: (credential, entry) =>
+        createQwenworkTaskCheckin(QWENWORKINTL, getChannelFetcher(QWENWORKINTL.id, entry.id)).claim(
+          credential as QwenworkCredential,
+        ),
+      precheckStatus: true,
+    },
     agnescode: {
       fetchBalanceDetailed: async (credential, call) =>
         fetchAgnescodeBalanceDetailed(

@@ -20,7 +20,7 @@
  * ## 图片输入
  *
  * 按用户明确要求，豆包目录模型与手填模型统一声明 `['text','image']`，不做白名单
- * 客户端准入；请求通过 `src/doubao-image.ts` 先经官方页面上传，再把资源 URI 放进
+ * 客户端准入；请求通过 `src/doubao-image.ts` 先经 ImageX/TOS 纯 HTTP 四步上传，再把资源 URI 放进
  * `block_type: 10052` 附件块。
  *
  * 工具调用（2026-12-17）：豆包没有 OpenAI function-calling 通道，故统一走
@@ -57,7 +57,6 @@ import { createModelCatalog, type CatalogEntry, type ModelCatalog } from './mode
 import type { AccountPool } from './account-pool.js'
 import { RemoteCatalogGate } from './remote-catalog-gate.js'
 import { collectImages, contentToText } from './openai-compat.js'
-import { BrowserDeploymentError } from './chromium-session.js'
 import { projectRequestImage, type ImageRequestTarget } from './image-budget.js'
 import {
   buildDoubaoImageAttachmentBlock,
@@ -68,7 +67,7 @@ import {
   DOUBAO_IMAGE_VERIFIED_MODELS,
   doubaoImageFormat,
   doubaoInputModalities,
-  uploadDoubaoImagesViaBrowser,
+  uploadDoubaoImages,
   type DoubaoImageAttachment,
   type DoubaoImageSource,
   type DoubaoImageUploader,
@@ -76,6 +75,8 @@ import {
 import { createDsmlMarkerNormalizer } from './sse.js'
 import { normalizeHarnessMessages, type HarnessMessageLike } from './message-shape.js'
 import { registerAdapterIdempotent } from './llm-register-compat.js'
+import { RATE_TEXT } from './rate-limit-resume.js'
+import { reportLedgerAccount } from './token-ledger.js'
 import { parseDoubaoCredential, type DoubaoCredential } from './doubao.js'
 import {
   buildDoubaoToolContract,
@@ -128,10 +129,45 @@ export const DOUBAO_DISPLAY_NAME = '豆包（Doubao）'
  */
 export const DOUBAO_CONTEXT_WINDOW_FALLBACK = 128_000
 
-export const DOUBAO_FALLBACK_MODELS: readonly DoubaoRemoteModel[] = [
-  { key: '0', name: '豆包 快速', modeId: '1', tags: [] },
+/**
+ * 上游「输入过长」业务码（HTTP 200 + 流内错误帧，不是 HTTP 413）。
+ *
+ * ⚠️ 与 `DOUBAO_RATE_LIMIT_CODE`（710022004）**必须分开**：两者都是 200 + 业务码，
+ * 但一个该压缩、一个该换号，混了就是两个方向都错。
+ */
+export const DOUBAO_INPUT_TOO_LONG_CODE = 613020001
 
-  { key: '3', name: '豆包 专家', modeId: '1', tags: [] },
+/**
+ * 「输入大概率已超窗口」的门槛（token）。
+ *
+ * ⚠️ **这个数字没有实测出处**，它是「比最小的已知窗口（32k）宽松、比 128k 保守」的折中，
+ * 配合下面的 `min(window × 0.75, 本常量)` 保证：小窗口模型的判据更早触发。
+ * 之所以敢用「宁可判超限」的松阈值：判据只在**上游已经回了 613020001**（确实太长）时才跑，
+ * 误判的代价只是「提前压缩一次」，漏判的代价是 `SERVER` + 宿主白重试 5 轮且不压缩。
+ */
+export const DOUBAO_LIKELY_CONTEXT_LIMIT_TOKENS = 96_000
+
+/**
+ * 估 `body` 的输入 token。
+ *
+ * ⚠️⚠️ **必须按 CJK 加权**（2026-12-27 对抗审计 P0）：原来写的是 `len / 4`，
+ * 对中文**低估约 2–4 倍** ⇒ 128k 窗口下的中文对话（约 13 万字）估出来只有 32k，
+ * 永远低于门槛 ⇒ 613020001 永远得不到 `CONTEXT_WINDOW_EXCEEDED`，
+ * 宿主也就不压缩、只白重试 5 轮。**判据在中文场景等于不存在**，而中文正是主力场景。
+ *
+ * 口径：CJK 字符按 **1 token/字**（DeepSeek 官方约 0.6，这里取高估 —— 见上「宁可判超限」），
+ * 其余按 4 字符/token。与 `aggregate-adapter` 的估算器同向，但**刻意不同值**：
+ * 那边用于「选候选」需要少误杀（偏低），这边用于「认输」需要少漏判（偏高）。
+ */
+export function estimateDoubaoBodyTokens(body: string): number {
+  const cjk = (body.match(/[\u3400-\u9fff\uf900-\ufaff\u3040-\u30ff]/g) ?? []).length
+  return Math.ceil(cjk + (body.length - cjk) / 4)
+}
+
+export const DOUBAO_FALLBACK_MODELS: readonly DoubaoRemoteModel[] = [
+  { key: '0', name: '豆包 快速', modeId: '3', itemId: 0, tags: [] },
+
+  { key: '3', name: '豆包 专家', modeId: '3', itemId: 3, tags: [] },
   { key: '9', name: '豆包 2.1 Auto', modeId: '3', tags: ['小额免费'] },
   { key: 'seed-lite-7b', name: '豆包 2.1 Lite', modeId: '3', tags: ['限时优惠 0.01x'] },
   { key: '5', name: '豆包 2.1 Pro', modeId: '3', tags: ['0.65x'] },
@@ -167,10 +203,13 @@ export interface DoubaoAdapterOptions {
     attachment: unknown,
     target: ImageRequestTarget,
   ) => Promise<{ data: Uint8Array; mediaType: string } | undefined>
-  /** 缺省走一次性官方页面上传；单测可注入内存实现。 */
+  /** 缺省走 `uploadDoubaoImages`（纯 Node HTTP 的 ImageX/TOS 四步上传）；单测可注入内存实现。 */
   readonly uploadImages?: DoubaoImageUploader
   /** 仅单测注入。 */
   readonly fetchImpl?: typeof fetch
+  readonly now?: () => number
+  readonly rateLimitCooldownMs?: number
+  readonly rateLimitRetryDelayMs?: number
 }
 
 /** 解析一个字节流为 ByteDance 三行帧的事件序列。 */
@@ -236,6 +275,36 @@ export function doubaoTextDeltaOf(data: string): string {
  * 接入会话复用后这一格**必然发生**：会话过期、用户在网页端删掉它、或换设备。
  */
 export const DOUBAO_CONVERSATION_GONE_CODE = 718013001
+export const DOUBAO_RATE_LIMIT_CODE = 710022004
+export const DOUBAO_RATE_LIMIT_COOLDOWN_MS = 60_000
+export const DOUBAO_RATE_LIMIT_RETRY_DELAY_MS = 1_500
+
+export function isDoubaoStreamRateLimited(error: { code: number; message: string }): boolean {
+  if (error.code === DOUBAO_RATE_LIMIT_CODE) return true
+  /**
+   * ⚠️ 文案判据**复用 `rate-limit-resume.ts` 的 `RATE_TEXT`**（全仓唯一一份），
+   * 再补一个豆包特有的「人数过多」。别在这里另写一条更窄的正则 —— 那会让
+   * 同一句「当前模型限流中」在适配器判 `SERVER`、在宿主判 `rate`（§5.1 的同型复发）。
+   */
+  return RATE_TEXT.test(error.message) || /人数过多/.test(error.message)
+}
+
+function sleepAbortable(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) return Promise.reject(signal.reason ?? new DOMException('The operation was aborted', 'AbortError'))
+  if (ms <= 0) return Promise.resolve()
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort)
+      resolve()
+    }, ms)
+    ;(timer as unknown as { unref?: () => void }).unref?.()
+    const onAbort = () => {
+      clearTimeout(timer)
+      reject(signal?.reason ?? new DOMException('The operation was aborted', 'AbortError'))
+    }
+    signal?.addEventListener('abort', onAbort, { once: true })
+  })
+}
 
 /**
  * ★★ 从 `SSE_ACK` 帧里取 `ack_client_meta.conversation_id`（issue #194）。
@@ -294,7 +363,11 @@ function resolveRemoteModel(model: string, catalog: readonly DoubaoRemoteModel[]
   // 「这条是合成的、我们并不知道它的真实窗口」⇒ 不给窗口兜底。
   // 删掉这个标记 = 给未知 id 编造 `contextWindow: 128000`，`model-catalog-parity`
   // 会**确定性地红**（不是 flaky，实测连续 3 次复现）。
-  return { key: model, name: model, modeId: '1', tags: [], synthesized: true }
+  //
+  // ⚠️ 2026-12-27（GitHub #331）：模式号改为**工作模式** `'3'`，与目录/兜底表/请求体
+  // 三处同源。此前这里是 `'1'`（对话模式），于是「目录外 id」既不上报档位、
+  // 又用对话模式路由，与其余模型的行为分叉。
+  return { key: model, name: model, modeId: '3', tags: [], synthesized: true }
 }
 
 interface DoubaoChatSession {
@@ -419,22 +492,35 @@ export function buildDoubaoChatBody(
     parts.push(toolContract)
   }
   const prompt = parts.join('\n').trim()
-  const isTask = remote.modeId === '3'
+  /**
+   * ⚠️⚠️ **路由参数统一为工作模式**（GitHub #331，2026-12-27）：
+   * `mode_id='3'` / `agent_mode=1` / `conversation_mode=2` / `ext.agent_mode='1'`。
+   *
+   * 旧实现按 `remote.modeId` 二分（`'1'` = 对话 + `agent_mode=2` / `conversation_mode=1`）。
+   * 报障者实测：同一模型既在对话菜单又在工作菜单时，目录推导会偏向对话模式，
+   * 于是**同一条渠道请求落在两套额度上**（对话额度 / 工作模式额度）。
+   * 现在目录（`doubao-upstream.ts`）、兜底表、合成条目、请求体**四处同源**。
+   *
+   * ⚠️ `need_deep_think` / `use_deep_think` 的取值规则**逐字保留**（`0/3/5/9` 与 `10001`
+   * 三档），只改路由三件套 —— 思考档位是另一套语义，不要顺手改。
+   */
+  const modeId = '3'
+  const agentMode = 1
+  const conversationMode = 2
   const localMessageId = 'msg_' + randomUUID()
   const uniqueKey = 'uk_' + randomUUID()
-  const modeId = isTask ? '3' : '1'
-  const agentMode = isTask ? 1 : 2
-  const conversationMode = isTask ? 2 : 1
   let reasoningEffort = '4'
-  let needDeepThink = 0
+  // ⚠️ `0 / 3 / 5 / 9` 取自身，其余一律 `10001`（旧规则**逐字保留**，勿改）。
+  //    对话模式那条「显式档位 ⇒ itemId=3」的特例随模式统一而消失 ——
+  //    它本来是给 `agent_mode=2` 的对话路由用的，现在没有对话路由了。
+  const fallbackItemId = ['0', '3', '5', '9'].includes(remote.key) ? Number(remote.key) : 10001
+  const needDeepThink = remote.itemId ?? fallbackItemId
   if (options.reasoningEffort !== undefined) {
     const selected = String(options.reasoningEffort)
     if (!remote.reasoning?.efforts.some((item) => item.id === selected)) {
       throw new LlmError('豆包：该模型未声明所选思考档位 ' + selected, 'UNSUPPORTED_REASONING_EFFORT')
     }
     reasoningEffort = selected
-    // 工作任务的上游开关是独立常量 10001，不是档位编号的偏移。
-    needDeepThink = isTask ? 10001 : 3
   }
   const textBlock = {
     block_type: 10000,
@@ -536,6 +622,7 @@ function doubaoBlockId(value: unknown): string | undefined {
 
 /** Stream-local owner-aware accumulator for Doubao reasoning and answer blocks. */
 class DoubaoTextTracker {
+  modelChoice?: string
   private readonly thinkingHeaders = new Set<string>()
   private readonly blocks = new Map<DoubaoTextKind, DoubaoAccumulatedBlock>()
   private readonly owners = new Map<string, DoubaoTextKind>()
@@ -593,6 +680,8 @@ class DoubaoTextTracker {
       for (const operation of operations) {
         if (typeof operation !== 'object' || operation === null) continue
         const op = operation as Record<string, unknown>
+        const choice = (op.patch_value as { ext?: { model_choice?: unknown } } | null)?.ext?.model_choice
+        if (typeof choice === 'string' && choice.length > 0) this.modelChoice = choice
         if (String(op.patch_object) === '111') continue
         this.pushBlocks(doubaoContentBlocks(op.patch_value), false, out)
       }
@@ -717,6 +806,47 @@ export class DoubaoAdapter extends LlmAdapter {
   private readonly catalogGate: RemoteCatalogGate
   private readonly catalog: ModelCatalog
   private readonly sessionQueues = new Map<string, Promise<void>>()
+  private readonly rateLimitCooldowns = new Map<string, number>()
+
+  private nowMs(): number {
+    return this.options.now?.() ?? Date.now()
+  }
+
+  private rateLimitCooldownMs(): number {
+    const v = this.options.rateLimitCooldownMs
+    return typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : DOUBAO_RATE_LIMIT_COOLDOWN_MS
+  }
+
+  private rateLimitRetryDelayMs(): number {
+    const v = this.options.rateLimitRetryDelayMs
+    return typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : DOUBAO_RATE_LIMIT_RETRY_DELAY_MS
+  }
+
+  private cooldownKey(accountId: string, modelKey: string): string {
+    return `${accountId}\0${modelKey}`
+  }
+
+  private remainingCooldownMs(accountId: string, modelKey: string): number {
+    const key = this.cooldownKey(accountId, modelKey)
+    const until = this.rateLimitCooldowns.get(key)
+    if (until === undefined) return 0
+    const remain = until - this.nowMs()
+    if (remain <= 0) {
+      this.rateLimitCooldowns.delete(key)
+      return 0
+    }
+    return remain
+  }
+
+  private markSlotRateLimited(accountId: string, modelKey: string): void {
+    const cooldownMs = this.rateLimitCooldownMs()
+    if (cooldownMs <= 0) return
+    this.rateLimitCooldowns.set(this.cooldownKey(accountId, modelKey), this.nowMs() + cooldownMs)
+  }
+
+  private clearSlotRateLimit(accountId: string, modelKey: string): void {
+    this.rateLimitCooldowns.delete(this.cooldownKey(accountId, modelKey))
+  }
   private remoteModels: readonly DoubaoRemoteModel[] = DOUBAO_FALLBACK_MODELS
   private remoteModelsLoaded = false
 
@@ -1010,14 +1140,54 @@ export class DoubaoAdapter extends LlmAdapter {
     const hasTools = tools.length > 0
     // 这一轮真正发给豆包的契约签名：随 SSE_ACK 写进会话缓存，供下一轮判断是否可省略。
     const toolContractSignature = doubaoDeclaredToolsSignature(tools)
-    const slots = await this.options.slots()
-    if (slots.length === 0) {
+    const allSlots = await this.options.slots()
+    if (allSlots.length === 0) {
       throw new LlmError('豆包：还没有可用的账号。请在 Jet Hub 的豆包卡片上扫码登录。', 'MISSING_CREDENTIAL')
     }
+    const validSlots = allSlots.filter(
+      (slot) => typeof slot.credential.cookie === 'string' && slot.credential.cookie.length > 0,
+    )
+    const activeSlots: DoubaoSlot[] = []
+    let minRemainMs = Number.POSITIVE_INFINITY
+    for (const slot of validSlots) {
+      const remain = this.remainingCooldownMs(slot.accountId, remote.key)
+      if (remain > 0) {
+        if (remain < minRemainMs) minRemainMs = remain
+      } else {
+        activeSlots.push(slot)
+      }
+    }
+    if (validSlots.length > 0 && activeSlots.length === 0) {
+      const waitMs = Number.isFinite(minRemainMs) ? Math.max(1_000, minRemainMs) : this.rateLimitCooldownMs()
+      const waitSec = Math.max(1, Math.ceil(waitMs / 1000))
+      throw new LlmError(
+        `豆包：模型 ${remote.key} 全部账号正在限流冷却中（约 ${waitSec} 秒后自动恢复）`,
+        'RATE_LIMIT',
+        { status: 429, providerRetryAfterMs: waitMs },
+      )
+    }
+
+    const attemptSlots = activeSlots.length > 0 ? activeSlots : allSlots
+    const cooldownMs = this.rateLimitCooldownMs()
+    const retryDelayMs = this.rateLimitRetryDelayMs()
     let lastError: LlmError | undefined
-    for (const slot of slots) {
+    const rateLimitedSlots: DoubaoSlot[] = []
+    let retriedAfterBackoff = false
+
+    for (let slotIndex = 0; ; slotIndex += 1) {
+      let slot: DoubaoSlot
+      if (slotIndex < attemptSlots.length) {
+        slot = attemptSlots[slotIndex]!
+      } else if (!retriedAfterBackoff && rateLimitedSlots.length > 0) {
+        retriedAfterBackoff = true
+        await sleepAbortable(retryDelayMs, options.signal)
+        slot = rateLimitedSlots[0]!
+      } else {
+        break
+      }
       options.signal?.throwIfAborted()
       if (typeof slot.credential.cookie !== 'string' || slot.credential.cookie.length === 0) continue
+      reportLedgerAccount(DOUBAO_PROVIDER, slot.accountId)
       /**
        * ★★ **每个账号用自己的会话缓存**（2026-11-29，issue #194）。
        *
@@ -1026,7 +1196,7 @@ export class DoubaoAdapter extends LlmAdapter {
       */
       const conversationKey = doubaoConversationKeyOf(slot.accountId, options.sessionId)
       const cachedConversation = getDoubaoConversation(conversationKey)
-      const cachedSession: DoubaoChatSession | undefined = cachedConversation === undefined
+      const cachedSession: DoubaoChatSession | undefined = cachedConversation?.modelKey !== remote.key
         ? undefined
         : {
             conversationId: cachedConversation.conversationId,
@@ -1054,10 +1224,13 @@ export class DoubaoAdapter extends LlmAdapter {
       let uploadedImages: readonly DoubaoImageAttachment[] = []
       if (sourceImages.length > 0) {
         try {
-          uploadedImages = await (this.options.uploadImages ?? uploadDoubaoImagesViaBrowser)(
+          uploadedImages = await (this.options.uploadImages ?? uploadDoubaoImages)(
             slot.credential,
             sourceImages,
-            { signal: options.signal },
+            {
+              signal: options.signal,
+              ...(this.options.fetchImpl === undefined ? {} : { fetchImpl: this.options.fetchImpl }),
+            },
           )
           if (uploadedImages.length !== sourceImages.length
             || uploadedImages.some((image) => typeof image.uri !== 'string' || image.uri.length === 0)) {
@@ -1073,15 +1246,10 @@ export class DoubaoAdapter extends LlmAdapter {
         } catch (error) {
           options.signal?.throwIfAborted()
           if (error instanceof Error && error.name === 'TimeoutError') {
-            const reason = error.message.length > 0 ? error.message : '官方页面图片上传超时'
+            const reason = error.message.length > 0 ? error.message : '图片上传超时'
             throw new LlmError(`豆包：${reason}，请重试。`, 'TIMEOUT', { cause: error })
           }
           const reason = error instanceof Error ? error.message : String(error)
-          if (error instanceof BrowserDeploymentError) {
-            throw new LlmError(`豆包：${reason}`, 'UNSUPPORTED_CONTENT', { cause: error })
-          }
-          // 上传发生在本机浏览器 / 官方页面，失败通常不是换一份 Cookie 就能修好；
-          // 不逐账号再启动 N 个浏览器。账号轮换只留给随后 chat 的明确账号失败。
           throw new LlmError(`豆包：图片上传失败：${reason}`, 'SERVER', { cause: error as Error })
         }
       }
@@ -1129,8 +1297,15 @@ export class DoubaoAdapter extends LlmAdapter {
           lastError = new LlmError(
             `豆包：上游返回 HTTP ${response.status}${suffix}`,
             code,
-            { status: response.status },
+            {
+              status: response.status,
+              ...(response.status === 429 && cooldownMs > 0 ? { providerRetryAfterMs: cooldownMs } : {}),
+            },
           )
+          if (response.status === 429) {
+            this.markSlotRateLimited(slot.accountId, remote.key)
+            if (!retriedAfterBackoff) rateLimitedSlots.push(slot)
+          }
           continue
         }
         raw = await response.text()
@@ -1172,6 +1347,7 @@ export class DoubaoAdapter extends LlmAdapter {
       const frames = parseDoubaoFrames(raw)
       const tracker = new DoubaoTextTracker()
       const chunks: StreamChunk[] = []
+      let streamRateLimitedError: LlmError | undefined
       for (const frame of frames) {
         /**
          * ★★ **`SSE_ACK` 里回传的 `conversation_id` 必须存下来**（2026-11-29，issue #194）。
@@ -1198,6 +1374,7 @@ export class DoubaoAdapter extends LlmAdapter {
           if (ackConversationId !== undefined) {
             setDoubaoConversation(conversationKey, {
               conversationId: ackConversationId,
+              modelKey: remote.key,
               // 记「这一轮发出去时的消息条数」——下次从这里开始裁增量。
               sentUserCount: nextSentMessageCount,
               // 记下这轮实际生效的工具契约签名：下一轮一致就不再重发整段契约。
@@ -1229,9 +1406,46 @@ export class DoubaoAdapter extends LlmAdapter {
               'INVALID_REQUEST',
             )
           }
+          if (isDoubaoStreamRateLimited(streamError)) {
+            streamRateLimitedError = new LlmError(
+              `豆包：上游限流（${streamError.code}${detail}）`,
+              'RATE_LIMIT',
+              {
+                status: 429,
+                ...(cooldownMs > 0 ? { providerRetryAfterMs: cooldownMs } : {}),
+              },
+            )
+            break
+          }
+          if (streamError.code === DOUBAO_INPUT_TOO_LONG_CODE) {
+            const estimatedTokens = estimateDoubaoBodyTokens(body)
+            const modelWindow = remote.contextWindow ?? DOUBAO_CONTEXT_WINDOW_FALLBACK
+            const threshold = Math.min(Math.floor(modelWindow * 0.75), DOUBAO_LIKELY_CONTEXT_LIMIT_TOKENS)
+            if (estimatedTokens >= threshold) {
+              deleteDoubaoConversation(conversationKey)
+              throw new LlmError(
+                `豆包：输入约 ${Math.round(estimatedTokens / 1000)}k token，超过模型上下文窗口限制（上游 ${streamError.code}${detail}）`,
+                'CONTEXT_WINDOW_EXCEEDED',
+                { status: 413 },
+              )
+            }
+          }
           throw new LlmError(`豆包：上游错误 ${streamError.code}${detail}`, 'SERVER')
         }
         for (const chunk of tracker.push(frame)) chunks.push(chunk)
+      }
+      if (streamRateLimitedError !== undefined) {
+        lastError = streamRateLimitedError
+        this.markSlotRateLimited(slot.accountId, remote.key)
+        if (!retriedAfterBackoff) rateLimitedSlots.push(slot)
+        continue
+      }
+      if (retriedAfterBackoff) {
+        this.clearSlotRateLimit(slot.accountId, remote.key)
+      }
+      if (remote.key.startsWith('person-') && tracker.modelChoice === 'default') {
+        deleteDoubaoConversation(conversationKey)
+        throw new LlmError(`豆包：指定的 ${remote.key} 未生效，上游回落到了默认模型`, 'INVALID_RESPONSE')
       }
       tracker.flush(chunks)
       let visibleText = tracker.answerText

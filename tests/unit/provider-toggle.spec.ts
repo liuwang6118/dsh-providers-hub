@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs'
 import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import {
+  buildRailSections,
   groupProviders,
   nextProviderOrderAfterDrop,
   nextProviderOrderAfterGroupDrop,
@@ -16,6 +17,7 @@ import {
 const HERE = dirname(fileURLToPath(import.meta.url))
 const source = readFileSync(resolve(HERE, '../../plugin-src/client/jet-hub.js'), 'utf8')
 const styles = readFileSync(resolve(HERE, '../../plugin-src/client/jet-hub-styles.js'), 'utf8')
+const proxyModalSource = readFileSync(resolve(HERE, '../../plugin-src/client/opencode-proxy-modal.js'), 'utf8')
 /**
  * 候选行**来源角标**的纯函数模块。
  *
@@ -155,6 +157,48 @@ describe('groupProviders（左侧分组）', () => {
     const { open, closed } = groupProviders(null, {})
     expect(open).toEqual([])
     expect(closed).toEqual([])
+  })
+})
+
+describe('buildRailSections 的自定义顺序（Gitee IL6FBH）', () => {
+  const mk = (...ids) => ids.map((id) => ({ id, label: id }));
+
+  it('★ order 非空 ⇒ 左栏按它排（同一品牌两家可以相邻）', () => {
+    const providers = mk('buddy', 'workbuddy', 'qoder', 'qodercn')
+    // 用户把两个腾讯系拖到一起：workbuddy 紧跟 buddy
+    const order = ['buddy', 'workbuddy', 'qoder', 'qodercn']
+    const view = buildRailSections(providers, null, order)
+    expect(view.channels.map((p) => p.id)).toEqual(['buddy', 'workbuddy', 'qoder', 'qodercn'])
+  })
+
+  it('★ order 为空 / null / 非数组 ⇒ 仍按显示名（PR #276 口径不变）', () => {
+    const providers = mk('workbuddy', 'buddy')
+    const byName = buildRailSections(providers, null).channels.map((p) => p.id)
+    expect(byName).toEqual(buildRailSections(providers, null, null).channels.map((p) => p.id))
+    expect(byName).toEqual(buildRailSections(providers, null, []).channels.map((p) => p.id))
+    expect(byName).toEqual(buildRailSections(providers, null, 'nope').channels.map((p) => p.id))
+  })
+
+  it('★★ order 里缺失的 id 排在最后，且保持原相对次序（新渠道不得冲到最前）', () => {
+    const providers = mk('a', 'b', 'c', 'newone')
+    const view = buildRailSections(providers, null, ['c', 'a'])
+    const ids = view.channels.map((p) => p.id)
+    expect(ids[0]).toBe('c')
+    expect(ids[1]).toBe('a')
+    expect(ids.slice(2).sort(), '未登记的必须沉底').toEqual(['b', 'newone'].sort())
+  })
+
+  it('★★ 分组（open/closed）继承自定义顺序', () => {
+    const providers = mk('x', 'y', 'z')
+    const statuses = { x: { closed: false }, y: { closed: false }, z: { closed: false } }
+    const view = buildRailSections(providers, statuses, ['z', 'y', 'x'])
+    expect(view.open.map((p) => p.id)).toEqual(['z', 'y', 'x'])
+  })
+
+  it('★ order 中重复 id 只认第一次出现（脏值不放大）', () => {
+    const providers = mk('a', 'b')
+    const view = buildRailSections(providers, null, ['b', 'b', 'a'])
+    expect(view.channels.map((p) => p.id)).toEqual(['b', 'a'])
   })
 })
 
@@ -417,7 +461,9 @@ describe('providerToggleSummary（页头与弹窗的计数）', () => {
 describe('供应商开关的接线（源码级回归）', () => {
   it('引用了纯逻辑模块，而不是在本文件里另写一份判定', () => {
     expect(source).toContain("from './provider-toggle.js'")
-    expect(source).toContain('groupProviders(')
+    // ⚠️ 2026-12-28（Gitee IL6FBH）：左栏还要吃 `providerOrder`（自定义拖拽顺序），
+    //    所以这里守的是「排序仍来自纯函数」，不再钉死两个实参的字面形态。
+    expect(source).toMatch(/buildRailSections\(PROVIDERS, providerStatuses, providerOrder\)/)
     expect(source).toContain('providerSwitchRows(')
     expect(source).toContain('providerToggleSummary(')
   })
@@ -429,32 +475,37 @@ describe('供应商开关的接线（源码级回归）', () => {
     expect(source).toContain('`已关闭 (${sections.closed.length})`')
   })
 
-  /**
-   * ⚠️ **按钮顺序：新建账号必须排在「国际站分流」之前**
-   * （2026-10-17 用户要求「minimax国际版的新建账号放在国际站分流之前」）。
-   *
-   * 理由：新建账号是**主操作**，分流设置是**排障用的次要入口**。
-   * 次要项排在主操作前面，会让用户先看到「分流设置」而不是「怎么加账号」。
-   *
-   * ⚠️ 判据用**位置先后**而不是「字符串包含」——后者对顺序完全不敏感，
-   * 把两个按钮调换位置它照样绿（本仓库记过「源码级断言必须锚定片段」）。
-   *
-   * ⚠️ 2026-10-26 起「新建账号」是**纯图标按钮**（文字收进 title/aria-label），
-   *    源码里不再有 `+ 新建账号` 这个字面量 ⇒ 锚点换成它唯一的接线特征
-   *    `newAccountAsksChannel(provider)` 的 onClick 判据。
-   *    这里断言的是**两个片段在同一段 headerActions 里的先后**，不是整份源码
-   *    里字符串谁先出现（`国际站分流设置` 在 title 文案里也出现过一次，
-   *    用裸 indexOf 会取到错误的那个位置）。
-   */
-  it('★★ minimaxintl 面板里「+ 新建账号」排在「国际站分流设置」之前', () => {
-    const newAccountAt = source.indexOf('if (newAccountAsksChannel(provider)) setPendingLogin(false)')
-    const xffAt = source.indexOf("'国际站分流设置'")
-    expect(newAccountAt, '找不到「+ 新建账号」的渲染点').toBeGreaterThan(-1)
-    expect(xffAt, '找不到「国际站分流设置」的渲染点').toBeGreaterThan(-1)
-    expect(
-      newAccountAt,
-      '「+ 新建账号」必须排在「国际站分流设置」之前（主操作在前、排障入口在后）',
-    ).toBeLessThan(xffAt)
+  it('★★ 移除国际站分流设置弹窗，并在 minimaxintl 页头顶部常驻地理分流说明', () => {
+    expect(source, '旧的「国际站分流设置」按钮/弹窗入口必须移除').not.toContain('国际站分流设置')
+    expect(source, 'MinimaxXffPanel 组件必须移除').not.toContain('MinimaxXffPanel')
+    expect(source, '不得再读取 minimax.getXff').not.toContain('minimax.getXff')
+    expect(source, '不得再写入 minimax.setXff').not.toContain('minimax.setXff')
+
+    const start = source.indexOf("React.createElement('div', { className: 'dim-jh-panelHead' }")
+    expect(start, '找不到 panelHead 容器').toBeGreaterThan(-1)
+    const titleRow = source.indexOf("className: 'dim-jh-panelTitleRow'", start)
+    const actions = source.indexOf("className: 'dim-jh-headerActions'", start)
+    expect(titleRow, '找不到标题行').toBeGreaterThan(start)
+    expect(actions, '找不到按钮组').toBeGreaterThan(titleRow)
+    const head = source.slice(start, actions)
+    const noticeAt = head.indexOf("provider === 'minimaxintl'")
+    expect(noticeAt, 'panelHead 里必须为 minimaxintl 渲染常驻说明').toBeGreaterThan(-1)
+    expect(noticeAt, '说明必须排在标题行之后、按钮组之前').toBeGreaterThan(titleRow - start)
+    const noticeEnd = head.indexOf(': null', noticeAt)
+    expect(noticeEnd, '找不到 minimaxintl 说明的结束点').toBeGreaterThan(noticeAt)
+    const notice = head.slice(noticeAt, noticeEnd)
+    expect(notice, '说明必须复用 .dim-jh-probeNotice 且作为直接子节点')
+      .toMatch(/^provider === 'minimaxintl'\s*\?\s*React\.createElement\('div',\s*\{\s*className: 'dim-jh-probeNotice'\s*\}/)
+    expect(notice, '说明不得设 data-tone').not.toContain("'data-tone'")
+    expect(notice, '说明必须提及地理分流与代理配置')
+      // PR #317 统一展示名：与 `src/minimax.ts` 的 `describeMinimaxGeoRoute` 同口径
+      .toMatch(/MiniMax Code \(国际版\) 按出口 IP 所在国家\/地区分流/)
+    expect(notice, '说明必须给出代理出口切换路径')
+      .toContain('请通过「渠道代理」、账号卡片「代理」或「设置 → 网络与代理」将出口切换至海外 IP。')
+    expect(notice, '说明不得出现 Markdown 星号').not.toContain('**')
+    expect(notice, '说明不得提及 X-Forwarded-For').not.toContain('X-Forwarded-For')
+    expect(proxyModalSource, '代理弹窗不得再引导旧的国际站分流设置').not.toContain('国际站分流设置')
+    expect(proxyModalSource, '代理弹窗不得再提及 X-Forwarded-For').not.toContain('X-Forwarded-For')
   })
 
   /**
@@ -462,8 +513,7 @@ describe('供应商开关的接线（源码级回归）', () => {
    *   「新建账号按钮改为图标」+「模型按钮移动到新建账号左边改为图标+模型」。
    *
    * 顺序契约：**模型列表 → 新建账号 → 刷新积分**。
-   * 三条都跟「本页有什么 / 怎么让本页变新」有关，挨在一起；而 minimaxintl 的
-   * 「国际站分流设置」是排障入口，必须排在它们之后。
+   * 三条都跟「本页有什么 / 怎么让本页变新」有关，挨在一起。
    *
    * ⚠️ 锚点必须选**唯一**的接线特征：
    *    - 模型列表：`aria-label': '模型列表'`（弹窗标题里也有「模型列表」三字，
@@ -1889,47 +1939,23 @@ describe('供应商弹窗的自定义排序（2026-10-06 拖拽需求）', () =>
     })
   })
 
-  // ⚠️ 2026-10-06 续作：主页 rail 跟随自定义排序 + 打开 Jet Hub 默认选中
-  // 自定义序第一位的供应商（用户需求，本机已验收）。
-  describe('自定义顺序的贯穿展示（主页 rail + 默认选中）', () => {
-    it('主页 rail 的已打开组恒按 providerOrder 排序；已关闭组由 opt-in 开关决定', () => {
-      // ⚠️ renderRail 在 JetHubPage 里（ProviderSwitchPanel 之后），panelBody()
-      // 的结束锚切不到它 —— 用整份 source 断言。
-      //
-      // ⚠️ 2026-10-17：调用点**多传了第三个实参**（声明顺序），用于把
-      // `providerOrder` 里缺失的新增 provider 补回声明位置
-      //（否则 `minimaxintl` 会被缀到末尾）。故判据不能写死旧的两参形态 ——
-      // 用正则在「已打开组」那段里找调用，允许任意实参列表。
-      expect(source).toMatch(/sortOpenProvidersByOrder\(\s*sections\.open,\s*providerOrder\b/)
-      /**
-       * ⚠️ **第三个实参必须真的传**（否则修复静默失效）：
-       * `sortOpenProvidersByOrder` 在缺省第三参时会退化为「缺失项缀尾」的旧行为 ——
-       * 那正是用户报障的形态。这条断言是本修复的**唯一源码级闸门**。
-       */
-      expect(source).toMatch(
-        /sortOpenProvidersByOrder\(\s*sections\.open,\s*providerOrder,\s*PROVIDERS\.map\(p => p\.id\)/,
-      )
-      /**
-       * 已关闭组走 `closedProviderGroupRows`（纯函数门控）：
-       * - 第 3 个实参仍是**声明顺序**（补位同上）；
-       * - 第 4 个实参必须是**开关值** `closedFollowsOrder` —— 漏传即静默退化成
-       *   「恒按声明顺序沉底」，正是 2026-10-06 的旧行为。
-       */
-      expect(source).toMatch(
-        /closedProviderGroupRows\(\s*sections\.closed,\s*providerOrder,\s*PROVIDERS\.map\(p => p\.id\),\s*closedFollowsOrder\b/,
-      )
+  describe('侧栏只按显示名排序', () => {
+    it('已打开和已关闭组直接使用侧栏分组结果，弹窗拖动不影响侧栏', () => {
+      const rail = source.slice(source.indexOf('const renderRail = () =>'), source.indexOf('const providerSummary = providerToggleSummary'))
+      expect(rail).toContain("sections.open, 'open')")
+      expect(rail).toContain("sections.closed, 'closed')")
+      expect(rail).not.toContain('providerOrder')
+      expect(source).not.toContain('provider.setAlphabeticalOrder')
     })
 
-    it('默认选中卡片 = 自定义序第一位（providerTouchedRef 一次性纠偏）', () => {
-      // 三处关键代码齐全：ref 声明 + 纠偏 effect + selectProvider 置 touched。
+    it('默认选中排序后的首个已打开渠道，用户点击后不再接管', () => {
+      expect(source).toContain('React.useState(railSections.channels[0]?.id ?? railSections.pinned[0]?.id)')
       expect(source).toContain('const providerTouchedRef = React.useRef(false);')
       expect(source).toContain('providerTouchedRef.current = true;')
       // 纠偏 effect 必须先查 touched，用户点过就不再接管。
       expect(source).toMatch(/if \(providerTouchedRef\.current\) return;/)
-      // 「已打开」过滤：首位已关闭时跳到下一个 open（否则渲染出空面板）。
-      expect(source).toMatch(
-        /providerOrder\.find\(id => providerStatuses === null \|\| providerStatuses\?\.\[id\]\?\.closed !== true\)/,
-      )
+      expect(source).toContain('const firstUsable = railSections.open[0] ?? railSections.channels[0];')
+      expect(source).toContain('setSelected(firstUsable.id);')
     })
   })
 })

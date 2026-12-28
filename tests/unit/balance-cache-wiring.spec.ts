@@ -278,6 +278,8 @@ describe('★★ 接线的**透传**腿（`provider-expiry.ts` 的 `context.cach
     // ⚠️ 2026-12-19：商汤小浣熊 / DevEco Code 接进折算时也接了 cachedBalance 透传。
     'raccoon',
     'deveco',
+    'qwenwork',
+    'qwenworkintl',
   ] as const
 
   it('★★ 所有接了 `cachedBalance` 透传的渠道都必须真的透传（本表即清单）', async () => {
@@ -420,10 +422,12 @@ describe('★★ 两条消费路径共用同一份缓存（回写 → 折算命�
     ))
     const code = raw.replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '')
     expect(code, '★ `collectCreditBalances` 必须回写成功读数')
-      .toMatch(/deps\.writeBalance\?\.\(entry\.id, balance\)/)
-    // ★ 反向：只写**成功**的余额（失败不写 —— 否则折算侧会把瞬时失败当结论）。
-    expect(code, '★ 回写必须有 `balance !== null` 守卫')
-      .toMatch(/if \(balance !== null\) deps\.writeBalance/)
+      .toMatch(/deps\.writeBalance\?\.\(entry\.id, balance(?:, extra)?\)/)
+    // ★ 反向：只写**成功**读数（失败不写 —— 否则折算侧会把瞬时失败当结论）。
+    // PR #286 双审 F3 起：`balance === null` 但无 error 且带 extra（ZCode 的
+    // 有 note 空额度）也是确定结论，允许回写；判据随之扩展为「非 null 或 无错带 extra」。
+    expect(code, '★ 回写必须有成功读数守卫（失败不写）')
+      .toMatch(/if \(balance !== null \|\| \(error === undefined && extra !== undefined\)\)\s*\{\s*deps\.writeBalance\?\.\(entry\.id, balance, extra\)/)
     // ⚠️⚠️ **还必须有「端点把 writeBalance 注入下去」这一腿**（2026-10-16 对抗审计实测的
     //    真实守卫缺口，编号 N4b）：只断言上面两行时，把**整段**
     //    `...balanceCacheOf() === undefined ? {} : { writeBalance: (accountId, balance) => … }`

@@ -85,6 +85,9 @@ import type { BaizhiCredential } from './baizhi.js'
 // ⚠️ AStudio（讯飞 AstronStudio）：三池各带 `*NextExpireTime` ⇒ 可精确折算
 //    （2026-10-20 新增）。判据链与 autoclaw 同形，只是时间字段确实存在。
 import { fetchAstudioBalanceDetailed } from './astudio-credits.js'
+import { fetchQwenworkBalanceDetailed } from './qwenwork-credits.js'
+import { QWENWORK, QWENWORKINTL, type QwenworkProduct } from './qwenwork-product.js'
+import type { QwenworkCredential } from './qwenwork.js'
 import { ASTUDIO } from './astudio-product.js'
 import type { AstudioCredential } from './astudio.js'
 import type { OfficeAceCredential } from './officeace-auth.js'
@@ -354,7 +357,7 @@ export const WIRED_EXPIRY_PROVIDERS: readonly string[] = Object.freeze([
   //    折算原语见 `minimaxExpiry`（两家共用，只换 product）。
   //    `/minimax-cloud/api/v1/credit/details` 的每条 `details[]` 都带
   //    `expire_at_ms`（毫秒时间戳）⇒ 可精确折算，无已知代价。
-  //    ⚠️ 国际站必须透传 `xff`（`pool.minimaxXff()`），否则 `agent.minimax.io`
+  //    ⚠️ 国际站必须走该账号的按账号出口代理，否则 `agent.minimax.io`
   //    307 到中国站、token 不被认 ⇒ 折算恒失败（IKMEVG）。
   //    ⚠️⚠️ **这是该陷阱的第 6 次复发**（cline → accio → officeace → autoclaw
   //    → astudio → minimax），症状恒定**静默**：**决定候选表可见性的是本表**，
@@ -373,7 +376,7 @@ export const WIRED_EXPIRY_PROVIDERS: readonly string[] = Object.freeze([
   //    折算原语：`provider-expiry.ts` 的 `magicrewintl` 条目 → 同一个 `magicrewExpiry`，
   //    但**必须传 `MAGICREW_INTL`**（传国内版会拿国内基址查国际账号余额）。
   'magicrewintl',
-  'doubao',
+  'doubao', 'qwenwork', 'qwenworkintl',
 ])
 
 /**
@@ -1300,7 +1303,7 @@ async function fetchBalanceWithCache(
  *
  * @param fetchBalance - 取余额的函数；返回 `null` 表示查询失败 ⇒ `UNUSABLE`。
  */
-async function sharedPackageExpiry(
+export async function sharedPackageExpiry(
   fetchBalance: () => Promise<CreditBalance | null>,
 ): Promise<number> {
   let balance
@@ -1650,11 +1653,15 @@ export async function autoclawExpiry(
   product: typeof AUTOCLAW,
   /** 共享读数入口（见 {@link buddyExpiry} 的同名参数）。 */
   cached?: () => Promise<CreditBalance | null | undefined>,
+  fetcher?: typeof fetch,
 ): Promise<number> {
   return sharedPackageExpiry(() => fetchBalanceWithCache(
     cached,
     async () => {
-      const result = await fetchAutoclawBalanceDetailed(credential, { product })
+      const result = await fetchAutoclawBalanceDetailed(credential, {
+        product,
+        ...(fetcher === undefined ? {} : { fetcher }),
+      })
       // ⚠️ 同上：`fetchBalanceDetailed` 的失败形态是 `balance: null + error`，
       //    `sharedPackageExpiry` 认「`null` ⇒ UNUSABLE」⇒ 只取 `balance`。
       return result.balance
@@ -1827,8 +1834,6 @@ export function doubaoExpiry(
  * 聚合每轮折算会对同一账号反复提问；没有共享读数就会白发大量重复请求
  * （与 buddy / trae / modelscope / autoclaw / astudio / minimax 同款理由）。
  *
- * ⚠️ **不加 XFF 需求**：与 minimax 国际站不同，Qoder 没有已知的地理分流，
- * ⇒ **刻意不加** `minimaxXff` 那类透传参数（凭空多一个参数只会让人以为有分流）。
  */
 export async function qoderExpiry(
   credential: QoderCredential,
@@ -1897,6 +1902,26 @@ export async function astudioExpiry(
 }
 
 /**
+ * 千问办公（QwenWork，国内站 / 国际站共用本原语，只换 product）：
+ * 三档积分钱包里的每个钱包带精确 `valid_to` ⇒ `deductionEndTime`，直接复用 `sharedPackageExpiry`（取最早到期）。
+ */
+export async function qwenworkExpiry(
+  credential: QwenworkCredential,
+  product: QwenworkProduct,
+  cached?: () => Promise<CreditBalance | null | undefined>,
+  fetcher?: typeof fetch,
+): Promise<number> {
+  return sharedPackageExpiry(() => fetchBalanceWithCache(
+    cached,
+    async () => {
+      const result = await fetchQwenworkBalanceDetailed(product, credential, fetcher)
+      // 同 astudio：fetchBalanceDetailed 失败形态是 `balance: null + error`，只取 balance。
+      return result.balance
+    },
+  ))
+}
+
+/**
  * minimax（MiniMax Code，中国版 / 国际版共用本原语，只换 product）：
  * **每条积分明细各带自己的到期时刻** ⇒ 可精确折算，无已知代价。
  *
@@ -1934,15 +1959,6 @@ export async function minimaxExpiry(
   /** 共享读数入口（见 {@link buddyExpiry} 的同名参数）。 */
   cached?: () => Promise<CreditBalance | null | undefined>,
   /**
-   * 国际站的 `X-Forwarded-For` 绕行头（见 `src/minimax.ts` 的 `withMinimaxXff`）。
-   *
-   * ⚠️ 必须透传：国际站按出口 IP 做地理分流，`agent.minimax.io` 会 307 到
-   * 中国站，而**跟随后中国站不认国际站 token**（`401 invalid access token`，
-   * 与「凭据真失效」逐字同形，issue IKMEVG）。不带 xff ⇒ 国际站账号的
-   * 到期折算恒失败 ⇒ 该渠道在聚合轮换里被静默剔除。
-   */
-  xff?: string,
-  /**
    * 该账号的出口 fetcher（**仅国际站**需要，PR !145 审计 P0 修法）。
    *
    * ## ⚠️⚠️ 为什么折算路径也必须换出口
@@ -1963,7 +1979,7 @@ export async function minimaxExpiry(
     cached,
     async () => {
       const result = await fetchMinimaxCreditBalanceDetailed(
-        credential, fetcher ?? fetch, product, xff,
+        credential, fetcher ?? fetch, product,
       )
       // ⚠️ 同 autoclaw / astudio：失败形态是 `balance: null + error`，
       //    `sharedPackageExpiry` 认「`null` ⇒ UNUSABLE」⇒ 只取 `balance`。

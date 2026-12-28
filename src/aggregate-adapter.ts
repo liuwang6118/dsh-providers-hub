@@ -48,7 +48,7 @@ import type { AggregateAllowedMap, AggregateOrderMap, AggregateRejectionMap } fr
 import { sourceKey, type AggregateAliases, type GroupAction } from './aggregate-aliases.js'
 import type { RpcAggregateCatalogResponse } from './types.js'
 import { clearGatewayCatalogCache } from './openai-gateway/models.js'
-import { applyModelAliases, buildVirtualModels, type VirtualModel } from './aggregate-catalog.js'
+import { applyModelAliases, buildVirtualModels, type CatalogModel, type VirtualModel } from './aggregate-catalog.js'
 import { bindAggregateDispatch } from './aggregate-dispatch-context.js'
 // ⚠️ `NEVER` / `UNUSABLE` **必须**从这里导入（Task 3 的共享底座）。它们从不在
 // `auto-adapter.ts` 里 `export` —— 从那里导入会编译失败（Task 3 复审已确认）。
@@ -232,6 +232,50 @@ export const AGGREGATE_CAPABILITY_FAILURE_TTL_MS = 30_000
  * 不是本 PR 引入；本 PR 引入的只是那句写错方向的注释）。
  */
 export const AGGREGATE_CONTEXT_WINDOW_DEGRADED_TTL_MS = 30_000
+
+/**
+ * 「某候选上次因上下文超限失败」这条记录的**上界**寿命。
+ *
+ * ⚠️⚠️ **实际寿命通常远短于它**（2026-12-27 对抗审计实测）：`applyCatalog()` 里的
+ * `capabilityCache.clear()` 一起会清掉 `contextOverflowByCandidate`，而目录刷新最短
+ * 60s 一次 ⇒ 真实寿命 ≈ 目录 TTL（或任意一次目录广播）而不是 10 分钟。
+ *
+ * 为什么**保留**这个清空：目录刷新可能带来**新的窗口值**，旧的「装不下」记录是拿旧窗口
+ * 算的，留着会按过期依据误杀候选。所以这里刻意让「目录刷新」优先于 TTL ——
+ * 本常量只是「目录一直不刷新」时的兜底上界。要改它之前先读这段。
+ */
+export const AGGREGATE_CONTEXT_OVERFLOW_TTL_MS = 10 * 60_000
+
+function measureTokenChars(value: unknown, acc: { total: number; cjk: number }): void {
+  if (typeof value === 'string') {
+    acc.total += value.length
+    for (let i = 0; i < value.length; i += 1) {
+      const code = value.charCodeAt(i)
+      if (code >= 0x4e00 && code <= 0x9fff) acc.cjk += 1
+    }
+    return
+  }
+  if (Array.isArray(value)) {
+    for (const item of value) measureTokenChars(item, acc)
+    return
+  }
+  if (value !== null && typeof value === 'object') {
+    const rec = value as Record<string, unknown>
+    if (rec.type === 'image') return
+    for (const [k, v] of Object.entries(rec)) {
+      if (k === 'data' || k === 'dataUrl' || k === 'base64') continue
+      measureTokenChars(v, acc)
+    }
+  }
+}
+
+export function estimateAggregateInputTokens(options: Pick<GenerateOptions, 'system' | 'messages' | 'tools'>): number {
+  const acc = { total: 0, cjk: 0 }
+  if (options.system !== undefined) measureTokenChars(options.system, acc)
+  if (Array.isArray(options.messages)) measureTokenChars(options.messages, acc)
+  if (Array.isArray(options.tools)) measureTokenChars(options.tools, acc)
+  return Math.floor((acc.total - acc.cjk) / 4 + acc.cjk / 2)
+}
 
 /**
  * **冷帧**（目录尚未推导出来）时 `resolveModel` 声明的上下文窗口。
@@ -472,6 +516,24 @@ export interface AggregateAdapterOptions {
    * ⚠️ 省略时视为 `'expiry'`（升级前行为）。
    */
   orderMode?: () => 'expiry' | 'manual'
+  /**
+   * 取某渠道**适配器自己的**目录（同步、零网络），用于并回宿主 `listModels` 丢掉的
+   * 扩展字段（目前只需 `isFree`）。
+   *
+   * ## ⚠️ 为什么必须有它
+   *
+   * 宿主 `LlmRuntime.listModels(provider)` 不是透传，而是按白名单逐条**重建**对象
+   * （只保留 provider/id/name/description/inputModalities/badge）⇒ 各适配器在
+   * `listModels` 条目上带的 `isFree` **到不了这里**。而免费/付费分池只认
+   * `isFree === true`（或 id 字面免费标识）；qoder 的 `qmodel_38max` / `qfmodel`
+   * 与 opencode 的 `big-pickle` 的 id 里没有免费字样 ⇒ 没有这次并回，它们会落进
+   * 付费池，`-free` 池永远空着。
+   *
+   * 由装配层注入（`index.ts` 的 `modelAdapters` 晚于本适配器构造，故用可变引用）。
+   * 读数只按 id 对齐、只取 `isFree === true`（`false`/缺失一律不动，绝不编造）。
+   * 省略或抛错 ⇒ 按宿主给出的原始目录处理（不阻断目录刷新）。
+   */
+  catalogModels?: (provider: string) => readonly Pick<CatalogModel, 'id' | 'isFree'>[] | undefined
 }
 
 /** 聚合适配器。 */
@@ -480,7 +542,7 @@ export class AggregateAdapter extends LlmAdapter {
   private catalog: VirtualModel[] = []
   private baseCatalog: VirtualModel[] = []
   // 保存路由目录（已过滤账号权限和手动开关），以便只替换点了刷新的渠道。
-  private providerCatalogs: Record<string, readonly { id: string; name?: string }[]> = {}
+  private providerCatalogs: Record<string, readonly CatalogModel[]> = {}
   private readonly manualVersions = new Map<string, number>()
   private readonly baseGroups = new Map<string, VirtualModel>()
   private aliasRevision = 0
@@ -706,6 +768,8 @@ export class AggregateAdapter extends LlmAdapter {
    * 成功）的 TTL 必须比正常判决短得多，见那里的注释。
    */
   private readonly contextWindowCache = new Map<string, ContextWindowEntry>()
+
+  private readonly contextOverflowByCandidate = new Map<string, { tokens: number; at: number }>()
 
   constructor(private readonly ctx: Context, private readonly options: AggregateAdapterOptions) {
     super()
@@ -1247,13 +1311,13 @@ export class AggregateAdapter extends LlmAdapter {
 
     const versions = new Map(this.manualVersions)
     const providers = this.providerIds()
-    const catalogs: Record<string, readonly { id: string; name?: string }[]> = {}
+    const catalogs: Record<string, readonly CatalogModel[]> = {}
     for (const provider of providers) {
       try {
         // ⚠️ `LlmRuntime.listModels(provider)` 只接受一个参数、**没有 signal 通道**
         //   （`dsh-llm/lib/index.js:1471`），故无法把 signal 透传下去；中止靠
         //    下面 catch 里的 `isAbortLike` 与循环开头的 `throwIfAborted` 兜住。
-        catalogs[provider] = await this.ctx.llm.listModels(provider)
+        catalogs[provider] = this.mergeDirectoryFreeFlags(provider, await this.ctx.llm.listModels(provider))
       } catch (error) {
         // ⚠️ **中止不得被吞成 warn**（本函数此前正是这样：把「用户取消」记成
         //    「读目录失败」并继续，且把截断结果缓存 60 秒）。
@@ -1310,10 +1374,34 @@ export class AggregateAdapter extends LlmAdapter {
     this.resetRoutingAfterRefresh()
   }
 
+  /**
+   * 把适配器目录里的 `isFree: true` 按 id 并回宿主重建过的条目。
+   *
+   * ⚠️ 必须同时在 `refreshCatalog`（`ctx.llm.listModels`）与 `updateProviderCatalog`
+   * （手动刷新，RPC 传的也是 `llm.listModels` 的结果）两处调用：只并一处会让
+   * 「手动刷新后免费模型掉回付费池」。
+   */
+  private mergeDirectoryFreeFlags<T extends { id: string }>(provider: string, models: readonly T[]): (T & { isFree?: boolean })[] {
+    let raw: readonly Pick<CatalogModel, 'id' | 'isFree'>[] | undefined
+    try {
+      raw = this.options.catalogModels?.(provider)
+    } catch (error) {
+      this.ctx.logger?.warn?.(`[aggregate] 读取 ${provider} 适配器目录失败（按宿主目录处理）：${String(error)}`)
+      raw = undefined
+    }
+    if (!Array.isArray(raw) || raw.length === 0) return [...models]
+    const freeIds = new Set<string>()
+    for (const item of raw) {
+      if (item?.isFree === true && typeof item.id === 'string' && item.id.length > 0) freeIds.add(item.id)
+    }
+    if (freeIds.size === 0) return [...models]
+    return models.map((model) => (freeIds.has(model.id) ? { ...model, isFree: true } : model))
+  }
+
   async updateProviderCatalog(provider: string, models: readonly { id: string; name?: string }[]): Promise<void> {
     if (!this.providerIds().includes(provider)) return
     this.manualVersions.set(provider, (this.manualVersions.get(provider) ?? 0) + 1)
-    this.providerCatalogs[provider] = models
+    this.providerCatalogs[provider] = this.mergeDirectoryFreeFlags(provider, models)
     if (this.catalogAt !== 0) {
       this.baseCatalog = buildVirtualModels(this.providerCatalogs)
       await this.applyCatalog(this.catalogAt)
@@ -1396,6 +1484,7 @@ export class AggregateAdapter extends LlmAdapter {
     // 用户看到的窗口与压缩阈值**长期错误**（本适配器刚修的就是这类缺陷）。
     this.capabilityCache.clear()
     this.contextWindowCache.clear()
+    this.contextOverflowByCandidate.clear()
     this.capabilityFailureCache.clear()
     this.capabilityInFlight.clear()
     // ⚠️ 空候选成因也随目录失效：它记的是「上一次为什么没有候选」，而目录一变
@@ -1794,6 +1883,7 @@ export class AggregateAdapter extends LlmAdapter {
     // ⚠️ 豆包（doubao，2026-11-28）：已接入模型目录、余额与临期折算，三处同改
     //    （本数组 + `WIRED_EXPIRY_PROVIDERS` + `createProviderExpiry()`）。
     'doubao',
+    'qwenwork', 'qwenworkintl',
   ])
 
   /**
@@ -2552,22 +2642,27 @@ export class AggregateAdapter extends LlmAdapter {
         // 带图判定必须在闭包里做：`prepareCall` 只拿到 provider/model，拿不到
         // `options.messages`。⚠️ 用与宿主 capability 同一函数（含 tool-result 递归）。
         const hasImage = options.messages.some((message) => contentHasImage(message.content))
-        if (!hasImage) return this.dispatch(targets, options, model)
-        if (imageTargets.length === 0) {
-          // 全池都不支持图片：**如实报错**，不把图降级成文字占位（后者会让模型
-          // 「看到一张图被抹掉」却不知道用户发了什么，属静默丢数据）。
-          throw new LlmError(
-            `aggregate: 「${model}」的候选渠道都不支持图片输入。`
-            + '请换一个支持图片的模型，或去掉图片后重试。',
-            'INVALID_REQUEST',
+        let baseTargets: readonly DispatchTarget[] = targets
+        if (hasImage) {
+          if (imageTargets.length === 0) {
+            // 全池都不支持图片：**如实报错**，不把图降级成文字占位（后者会让模型
+            // 「看到一张图被抹掉」却不知道用户发了什么，属静默丢数据）。
+            throw new LlmError(
+              `aggregate: 「${model}」的候选渠道都不支持图片输入。`
+              + '请换一个支持图片的模型，或去掉图片后重试。',
+              'INVALID_REQUEST',
+            )
+          }
+          // 带图时只用声明支持图片的候选（顺序仍是临期升序）。
+          this.ctx.logger?.warn?.(
+            `[aggregate] 带图请求：改用支持图片的 ${imageTargets.length} 个候选`
+            + `（共 ${targets.length} 个），首个为 ${imageTargets[0]!.provider}（${imageTargets[0]!.realId}）`,
           )
+          baseTargets = imageTargets
         }
-        // 带图时只用声明支持图片的候选（顺序仍是临期升序）。
-        this.ctx.logger?.warn?.(
-          `[aggregate] 带图请求：改用支持图片的 ${imageTargets.length} 个候选`
-          + `（共 ${targets.length} 个），首个为 ${imageTargets[0]!.provider}（${imageTargets[0]!.realId}）`,
-        )
-        return this.dispatch(imageTargets, options, model)
+        const estimatedTokens = estimateAggregateInputTokens(options)
+        const activeTargets = this.filterByContextWindow(baseTargets, estimatedTokens)
+        return this.dispatch(activeTargets, options, model, estimatedTokens)
       },
     }
   }
@@ -2874,10 +2969,12 @@ export class AggregateAdapter extends LlmAdapter {
     )
     const targets: DispatchTarget[] = picked.map((candidate, index) => {
       const capability = capabilities[index]!
-      // ⚠️ 只取 `DispatchTarget` 需要的两项：`capability` 上的 `contextWindow` /
-      //    `resolved` 是本适配器内部的推导中间量，摊进目标对象只会在日志与
-      //    序列化里留下无意义的字段（`resolved` 尤其容易被误读成「这次请求成功了」）。
-      return { ...candidate, efforts: capability.efforts, imageCapable: capability.imageCapable }
+      return {
+        ...candidate,
+        efforts: capability.efforts,
+        imageCapable: capability.imageCapable,
+        ...(capability.contextWindow !== undefined ? { contextWindow: capability.contextWindow } : {}),
+      }
     })
     // ⚠️ 只在**非空**时写缓存：空候选通常意味着「所有渠道都不可用」——那是**瞬时**
     // 状态（如额度刚好用尽、账号正在限流），缓存 60 秒会让用户在这期间即使恢复了
@@ -3593,6 +3690,60 @@ export class AggregateAdapter extends LlmAdapter {
    * 拦下 `UNSUPPORTED_REASONING_EFFORT`。故复用仓库既有的
    * {@link translateReasoningEffort}：不可表达时**不下发该字段**而非抛错。
    */
+  private rememberContextOverflow(provider: string, realId: string, estimatedTokens: number): void {
+    if (estimatedTokens <= 0) return
+    const now = this.options.now?.() ?? Date.now()
+    const key = `${provider}\u0000${realId}`
+    const prev = this.contextOverflowByCandidate.get(key)
+    const tokens = prev !== undefined && now - prev.at < AGGREGATE_CONTEXT_OVERFLOW_TTL_MS
+      ? Math.min(prev.tokens, estimatedTokens)
+      : estimatedTokens
+    this.contextOverflowByCandidate.set(key, { tokens, at: now })
+  }
+
+  private exceedsCandidateWindow(target: DispatchTarget, estimatedTokens: number, now: number): boolean {
+    if (estimatedTokens <= 0) return false
+    if (target.contextWindow !== undefined && estimatedTokens > target.contextWindow) return true
+    const key = `${target.provider}\u0000${target.realId}`
+    const overflow = this.contextOverflowByCandidate.get(key)
+    if (overflow !== undefined) {
+      if (now - overflow.at < AGGREGATE_CONTEXT_OVERFLOW_TTL_MS) {
+        if (estimatedTokens >= overflow.tokens) return true
+      } else {
+        this.contextOverflowByCandidate.delete(key)
+      }
+    }
+    return false
+  }
+
+  private filterByContextWindow(
+    targets: readonly DispatchTarget[],
+    estimatedTokens: number,
+  ): readonly DispatchTarget[] {
+    if (estimatedTokens <= 0 || targets.length <= 1) return targets
+    const now = this.options.now?.() ?? Date.now()
+    const fitting = targets.filter((target) => !this.exceedsCandidateWindow(target, estimatedTokens, now))
+    if (fitting.length === 0) {
+      /**
+       * ⚠️ 全部候选都「装不下」时**仍按原表尝试**（fail-open：宁可让上游拒一次，
+       * 也不要 0 候选），但**必须留一条日志** —— 否则用户看到的是 N 条各自的上游报错，
+       * 完全不知道「其实是输入超过了所有候选的窗口」（2026-12-27 对抗审计）。
+       */
+      this.ctx.logger?.warn?.(
+        `[aggregate] 长上下文请求（约 ${Math.round(estimatedTokens / 1000)}k token）：`
+        + `全部 ${targets.length} 个候选的上下文窗口都偏小，仍按原顺序尝试（可能被上游拒绝）`,
+      )
+      return targets
+    }
+    if (fitting.length === targets.length) return targets
+    this.ctx.logger?.warn?.(
+      `[aggregate] 长上下文请求（约 ${Math.round(estimatedTokens / 1000)}k token）：跳过 `
+      + `${targets.length - fitting.length} 个上下文窗口不足的候选，`
+      + `改用 ${fitting.length} 个匹配候选（首个为 ${fitting[0]!.provider}（${fitting[0]!.realId}））`,
+    )
+    return fitting
+  }
+
   private dispatch(
     targets: readonly DispatchTarget[],
     options: GenerateOptions,
@@ -3601,6 +3752,7 @@ export class AggregateAdapter extends LlmAdapter {
      * 记录**归属**（P3：徽标按虚拟模型分别记忆，规格 §6.3 的 P3「每虚拟模型一条」）。
      */
     modelKey: string,
+    estimatedTokens = 0,
   ): AsyncIterable<StreamChunk> {
     const self = this
     return (async function* () {
@@ -3993,6 +4145,9 @@ export class AggregateAdapter extends LlmAdapter {
             )
             throw error
           }
+          if (error instanceof LlmError && error.code === 'CONTEXT_WINDOW_EXCEEDED' && estimatedTokens > 0) {
+            self.rememberContextOverflow(target.provider, target.realId, estimatedTokens)
+          }
           if (index + 1 < targets.length) {
             self.ctx.logger?.warn?.(
               `[aggregate] ${target.provider}（${target.realId}）失败，切换下一个候选：${String(error)}`,
@@ -4028,7 +4183,7 @@ export class AggregateAdapter extends LlmAdapter {
     if (target.efforts.length === 0) {
       return this.ctx.llm.stream({ ...base, reasoningEffort: undefined })
     }
-    const mapped = translateReasoningEffort(requestedEffort, target.efforts)
+    const mapped = translateReasoningEffort(requestedEffort, target.efforts, target.provider)
     if (mapped.kind === 'exact') return this.ctx.llm.stream(base)
     if (mapped.kind === 'mapped') {
       return this.ctx.llm.stream({
@@ -4058,6 +4213,7 @@ interface DispatchTarget extends RankedCandidate {
    * 与全仓「未知不编造」一致。
    */
   imageCapable: boolean
+  contextWindow?: number
 }
 
 /**

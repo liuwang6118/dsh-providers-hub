@@ -5,7 +5,9 @@ import {
   AGGREGATE_CAPABILITY_TIMEOUT_MS,
   AGGREGATE_CATALOG_TTL_MS,
   AGGREGATE_COLD_CONTEXT_WINDOW,
+  AGGREGATE_CONTEXT_OVERFLOW_TTL_MS,
   AGGREGATE_CONTEXT_WINDOW_DEGRADED_TTL_MS,
+  estimateAggregateInputTokens,
   AGGREGATE_FALLBACK_CONTEXT_WINDOW,
   AGGREGATE_PROVIDER,
   maxAttemptsFor,
@@ -622,6 +624,117 @@ describe('AggregateAdapter：resolveModel 必须按入参回填', () => {
     const info = await adapter.resolveModel(AGGREGATE_PROVIDER, 'auto')
     expect(info.reasoning).toBeDefined()
     expect(info.reasoning!.efforts.length).toBeGreaterThan(0)
+  })
+})
+
+/**
+ * ★★ 免费标记的**真实链路**：宿主 `LlmRuntime.listModels()` 按白名单重建条目、
+ *    把 `isFree` 剥掉。聚合必须从**适配器自己的目录**（`modelAdapters[p].listAllModels()`）
+ * 按 id 把 `isFree: true` 并回来，否则 `-free` 池永远为空、免费模型落进付费池。
+ *
+ * ⚠️ 这里的桩**复刻宿主形状**：`llm.listModels` 返回的条目只有 id/name/provider
+ * （**没有** isFree），`catalogModels` 才带 isFree。若测试直接把 isFree 塞进
+ * `llm.listModels` 的目录，测的就是一个生产不存在的形状（假绿）。
+ */
+describe('★★ 聚合目录：isFree 必须从适配器目录按 id 并回（宿主 listModels 会剥掉它）', () => {
+  type HostModel = { id: string; name: string; provider?: string }
+  /** 宿主重建后的形状（无 isFree），以及适配器目录（带 isFree）。 */
+  const HOST: Record<string, HostModel[]> = {
+    qoder: [
+      { id: 'qmodel_38max', name: 'Qwen3.8-Max', provider: 'qoder' },
+      { id: 'qfmodel', name: 'Qwen3.8-Flash', provider: 'qoder' },
+      { id: 'ultimate', name: 'Ultimate', provider: 'qoder' },
+    ],
+    opencode: [
+      { id: 'big-pickle', name: 'Big Pickle', provider: 'opencode' },
+      { id: 'glm-5.2', name: 'GLM-5.2', provider: 'opencode' },
+    ],
+  }
+  /** 适配器 listAllModels 的结果（生产里由 ModelCatalog 的 toCatalogEntry 带出 isFree）。 */
+  const RAW: Record<string, Array<{ id: string; name: string; isFree?: boolean }>> = {
+    qoder: [
+      { id: 'qmodel_38max', name: 'Qwen3.8-Max', isFree: true },
+      { id: 'qfmodel', name: 'Qwen3.8-Flash', isFree: true },
+      { id: 'ultimate', name: 'Ultimate' },
+    ],
+    opencode: [
+      { id: 'big-pickle', name: 'Big Pickle', isFree: true },
+      { id: 'glm-5.2', name: 'GLM-5.2', isFree: false },
+    ],
+  }
+
+  function makeHostShapeCtx(): never {
+    const catalogs: Record<string, HostModel[]> = { ...HOST }
+    return {
+      logger: { warn: () => {}, info: () => {}, error: () => {} },
+      llm: {
+        listProviders: () => Object.keys(catalogs).map((id) => ({ id, name: id })),
+        // 宿主白名单重建：只给 id/name/provider，**刻意不含 isFree**。
+        listModels: async (provider: string) => (catalogs[provider] ?? []).map((m) => ({
+          id: m.id, name: m.name, provider,
+        })),
+        resolveModelInfo: async (provider: string, id: string) => ({ provider, id }),
+        stream: () => { throw new Error('本用例不应调用 stream') },
+      },
+    } as never
+  }
+
+  it('★★ refreshCatalog（冷读）：qoder 的 qmodel_38max / qfmodel 与 opencode 的 big-pickle 落 -free 键', async () => {
+    const adapter = new AggregateAdapter(makeHostShapeCtx(), {
+      accountPool: makePool(),
+      catalogModels: (provider) => RAW[provider],
+    })
+    await warmCatalog(adapter)
+    // ⚠️ 用 `listAllModels()`（全量、不套可路由门控）：`listModels` 会过滤掉
+    //    未接入临期折算的渠道，而这里要读的是**目录身份**（免费/付费分池）。
+    const keys = adapter.listAllModels().map((m) => m.id)
+
+    // 三个免费模型的规范键必须带 -free 后缀（落免费池）。
+    expect(keys).toContain('qwen3-8-max-free')
+    expect(keys).toContain('qwen3-8-flash-free')
+    expect(keys).toContain('big-pickle-free')
+    // 付费模型/未标 isFree 的模型不得被标成免费。
+    expect(keys).not.toContain('qwen3-8-max')
+    expect(keys).not.toContain('qwen3-8-flash')
+    expect(keys).not.toContain('big-pickle')
+    expect(keys).toContain('ultimate')
+  })
+
+  it('★★ 对照：不注入 catalogModels（宿主剥掉 isFree）⇒ 免费模型落回付费池（-free 键为空）', async () => {
+    const adapter = new AggregateAdapter(makeHostShapeCtx(), { accountPool: makePool() })
+    await warmCatalog(adapter)
+    const keys = adapter.listAllModels().map((m) => m.id)
+    expect(keys.some((k) => k.endsWith('-free')), '宿主形状下没有 isFree 就产不出 -free 键').toBe(false)
+    expect(keys).toContain('qwen3-8-max')
+    expect(keys).toContain('qwen3-8-flash')
+    expect(keys).toContain('big-pickle')
+  })
+
+  it('★★ updateProviderCatalog（手动刷新）：传进来的同样是宿主形状，isFree 必须仍被并回', async () => {
+    const adapter = new AggregateAdapter(makeHostShapeCtx(), {
+      accountPool: makePool(),
+      catalogModels: (provider) => RAW[provider],
+    })
+    await warmCatalog(adapter)
+    // 用户手动点了 qoder 的刷新：RPC 传的 models 来自 `llm.listModels`（无 isFree）。
+    await adapter.updateProviderCatalog('qoder', HOST.qoder!.map((m) => ({ id: m.id, name: m.name })))
+    const keys = adapter.listAllModels().map((m) => m.id)
+    expect(keys, '手动刷新后免费模型不得掉回付费池').toContain('qwen3-8-max-free')
+    expect(keys).toContain('qwen3-8-flash-free')
+    expect(keys).not.toContain('qwen3-8-max')
+    // opencode 那一份来自 refreshCatalog，仍应在。
+    expect(keys).toContain('big-pickle-free')
+  })
+
+  it('★ catalogModels 抛错：按宿主目录继续（不阻断刷新），不把付费模型误标成免费', async () => {
+    const adapter = new AggregateAdapter(makeHostShapeCtx(), {
+      accountPool: makePool(),
+      catalogModels: () => { throw new Error('boom') },
+    })
+    await warmCatalog(adapter)
+    const keys = adapter.listAllModels().map((m) => m.id)
+    expect(keys).toContain('qwen3-8-max')
+    expect(keys.some((k) => k.endsWith('-free'))).toBe(false)
   })
 })
 
@@ -1344,6 +1457,51 @@ describe('prepareCall：真实链路 prepareCall → call.stream', () => {
     ])
   })
 
+  it('档位逐候选翻译：doubao 的数字档按目标声明翻译（删掉 target.provider 透传必红）', async () => {
+    // ⚠️ 聚合的候选可以包含 doubao；它的思考档位 id 是数字字符串（3/5/6）。
+    //    翻译必须带着**目标候选的 provider** 进入 translateReasoningEffort，否则
+    //    数字 id 不会被识别为档位名 ⇒ 用户请求的 high 被判 unexpressible 静默摘掉。
+    //    断言落在 `ctx.llm.stream` 实际收到的 reasoningEffort 上（不是只断 helper）：
+    //    删掉 aggregate-adapter 的 `target.provider` 实参时，'5' 会变成 undefined。
+    const seen: Array<{ provider: string; effort: string | undefined }> = []
+    const ctx = {
+      logger: { warn: () => {}, info: () => {}, error: () => {} },
+      llm: {
+        listModels: async (provider: string) => (provider === 'doubao'
+          ? [{ id: 'deepseek-v4.1-flash', name: 'Deepseek-V4.1-Flash' }]
+          : []),
+        listProviders: () => [{ id: 'doubao', name: 'doubao' }],
+        resolveModelInfo: async (provider: string) => (provider === 'doubao'
+          ? { reasoning: { efforts: [{ id: '3' }, { id: '5' }, { id: '6' }] } }
+          : undefined),
+        stream: (options: { provider: string; reasoningEffort?: string }) => {
+          seen.push({ provider: options.provider, effort: options.reasoningEffort })
+          return (async function* () { yield { type: 'text', text: 'ok' } })()
+        },
+      },
+    } as never
+    const adapter = new AggregateAdapter(ctx, {
+      accountPool: makePool(),
+      expiryProbe: async () => 100,
+    })
+    const call = await adapter.prepareCall(AGGREGATE_PROVIDER, 'deepseek-v4-1-flash')
+    const cases: ReadonlyArray<readonly [string, string | undefined]> = [
+      ['high', '5'],    // 规范名 high(5) 同距同强落到数字 5（mapped）
+      ['medium', '5'],  // medium(4) 距 '3'(low=3) 和 '5'(high=5) 都是 1 ⇒ 同距取高 → '5'
+      ['max', '6'],     // max(7) 在声明里无 exact，最近的已声明档位是 '6'(xhigh=6)
+      ['low', '3'],     // low(3) 就近落到 '3'
+      ['none', undefined], // 声明里没有关闭族 ⇒ 不可表达，摘掉字段（不是随便下发）
+    ]
+    for (const [requested, expected] of cases) {
+      seen.length = 0
+      for await (const _ of call.stream({
+        messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }],
+        reasoningEffort: requested,
+      } as never)) { /* drain */ }
+      expect(seen).toEqual([{ provider: 'doubao', effort: expected }])
+    }
+  })
+
   it('带图请求只用声明支持图片的候选（不支持的那个被改道掉）', async () => {
     // ⚠️ 第一交付物：带图时**不能**把图发给没声明 image 的渠道 —— 失败现象会是
     // 上游报错（用户看不出真因）。判据是「发往序列里没有 codearts」。
@@ -2043,7 +2201,7 @@ describe('★ 未接入临期折算的渠道：模型**仍然可见**（用户 2
     //    它**仍在聚合面板**里（`describeCatalog` 不受本过滤影响），
     //    用户在那里展开、逐条打开后它就回到选择器。
     const adapter = new AggregateAdapter(
-      makeCtx({ cline: [{ id: 'cline-free/deepseek-v4.1-flash', name: 'DeepSeek V4.1 Flash' }] }),
+      makeCtx({ cline: [{ id: 'cline-pass/deepseek-v4.1-flash', name: 'DeepSeek V4.1 Flash' }] }),
       { accountPool: pool, expiryProbe: async () => 100 },
     )
     await warmCatalog(adapter)
@@ -2065,11 +2223,11 @@ describe('★ 未接入临期折算的渠道：模型**仍然可见**（用户 2
     // ⚠️ 这条与上一条构成**一对**：只测「没打开时不显示」会让「打开后也不显示」
     //    的缺陷全绿（那是本仓库反复出现的「只测一个方向」形态）。
     const adapter = new AggregateAdapter(
-      makeCtx({ cline: [{ id: 'cline-free/deepseek-v4.1-flash', name: 'DeepSeek V4.1 Flash' }] }),
+      makeCtx({ cline: [{ id: 'cline-pass/deepseek-v4.1-flash', name: 'DeepSeek V4.1 Flash' }] }),
       {
         accountPool: pool,
         expiryProbe: async () => 100,
-        allowed: () => ({ 'deepseek-v4-1-flash': { cline: { 'cline-free/deepseek-v4.1-flash': true } } }),
+        allowed: () => ({ 'deepseek-v4-1-flash': { cline: { 'cline-pass/deepseek-v4.1-flash': true } } }),
       },
     )
     await warmCatalog(adapter)
@@ -2131,7 +2289,7 @@ describe('★ 未接入临期折算的渠道：模型**仍然可见**（用户 2
     const adapter = new AggregateAdapter(
       makeCtx({
         buddy: [{ id: 'deepseek-v4.1-flash', name: 'Deepseek-V4.1-Flash' }],
-        cline: [{ id: 'cline-free/deepseek-v4.1-flash', name: 'DeepSeek V4.1 Flash' }],
+        cline: [{ id: 'cline-pass/deepseek-v4.1-flash', name: 'DeepSeek V4.1 Flash' }],
       }),
       { accountPool: pool, expiryProbe: async () => 100 },
     )
@@ -2154,12 +2312,12 @@ describe('★ 未接入临期折算的渠道：模型**仍然可见**（用户 2
     const adapter = new AggregateAdapter(
       makeCtx({
         buddy: [{ id: 'deepseek-v4.1-flash', name: 'Deepseek-V4.1-Flash · x0.15' }],
-        cline: [{ id: 'cline-free/deepseek-v4.1-flash', name: 'DeepSeek V4.1 Flash · x0.01' }],
+        cline: [{ id: 'cline-pass/deepseek-v4.1-flash', name: 'DeepSeek V4.1 Flash · x0.01' }],
       }),
       {
         accountPool: pool,
         expiryProbe: async () => 100,
-        allowed: () => ({ 'deepseek-v4-1-flash': { cline: { 'cline-free/deepseek-v4.1-flash': true } } }),
+        allowed: () => ({ 'deepseek-v4-1-flash': { cline: { 'cline-pass/deepseek-v4.1-flash': true } } }),
       },
     )
     const catalog = await adapter.describeCatalog()
@@ -5038,5 +5196,319 @@ describe('modelRoutable：聚合层的两处复核都有牙', () => {
     const fresh: Target = { provider: 'lobsterai', realId: 'fresh' }
     expect((await whitebox(adapter).availableByModel([fresh])).get(fresh)).toBe(true)
     expect(poolCalls, '可路由的模型仍要走原来的查池路径').toBe(1)
+  })
+})
+
+describe('★★★ 聚合路由按上下文窗口预过滤与动态 CONTEXT_WINDOW_EXCEEDED 避让', () => {
+  it('estimateAggregateInputTokens 保守估算中英文文本且跳过图片 base64', () => {
+    const ascii = estimateAggregateInputTokens({
+      messages: [{ role: 'user', content: [{ type: 'text', text: 'a'.repeat(400_000) }] }] as never,
+    })
+    expect(ascii).toBeGreaterThanOrEqual(100_000)
+    expect(ascii).toBeLessThan(100_020)
+    const cjk = estimateAggregateInputTokens({
+      messages: [{ role: 'user', content: [{ type: 'text', text: '汉'.repeat(200_000) }] }] as never,
+    })
+    expect(cjk).toBeGreaterThanOrEqual(100_000)
+    expect(cjk).toBeLessThan(100_020)
+    const withImage = estimateAggregateInputTokens({
+      messages: [{
+        role: 'user',
+        content: [
+          { type: 'text', text: 'hi' },
+          { type: 'image', data: 'A'.repeat(2_000_000), mediaType: 'image/png' },
+        ],
+      }] as never,
+    })
+    expect(withImage).toBeLessThan(100)
+  })
+
+  it('长上下文请求（300K token）自动跳过 128K 窗口候选（如 doubao），直达 1M 候选；短请求仍首选前者', async () => {
+    const called: string[] = []
+    const ctx = {
+      logger: { warn: () => {}, info: () => {}, error: () => {} },
+      llm: {
+        listProviders: () => [{ id: 'doubao', name: 'doubao' }, { id: 'workbuddy', name: 'workbuddy' }],
+        listModels: async (provider: string) => provider === 'doubao'
+          ? [{ id: 'person-glm-5-3-flash-261111', name: 'GLM 5.3 Flash' }]
+          : [{ id: 'glm-5.3-flash', name: 'GLM-5.3-Flash' }],
+        resolveModelInfo: async (provider: string, id: string) => ({
+          provider,
+          id,
+          context: { contextWindow: provider === 'doubao' ? 128_000 : 1_000_000 },
+        }),
+        stream: (opts: { provider: string; model: string }) => {
+          called.push(`${opts.provider}/${opts.model}`)
+          return (async function* () {
+            yield { type: 'text-delta', index: 0, text: 'ok' }
+            yield { type: 'finish', reason: { kind: 'stop' } }
+          })()
+        },
+      },
+    } as never
+    const adapter = new AggregateAdapter(ctx, {
+      accountPool: makePool(),
+      expiryProbe: async (provider: string) => (provider === 'doubao' ? 100 : 200),
+    })
+    await warmCatalog(adapter)
+
+    const prepared = await adapter.prepareCall(AGGREGATE_PROVIDER, 'glm-5-3-flash')
+    for await (const _ of prepared.stream({
+      provider: AGGREGATE_PROVIDER,
+      model: 'glm-5-3-flash',
+      messages: [{ role: 'user', content: [{ type: 'text', text: 'x'.repeat(1_200_000) }] }] as never,
+    } as never)) {
+    }
+    expect(called).toEqual(['workbuddy/glm-5.3-flash'])
+
+    called.length = 0
+    for await (const _ of prepared.stream({
+      provider: AGGREGATE_PROVIDER,
+      model: 'glm-5-3-flash',
+      messages: [{ role: 'user', content: [{ type: 'text', text: 'short hello' }] }] as never,
+    } as never)) {
+    }
+    expect(called).toEqual(['doubao/person-glm-5-3-flash-261111'])
+  })
+
+  /**
+   * ⚠️ 对抗审计 M2/M3：`contextWindow` 未知时的定稿语义是**放行**（AGENTS「未知 ≠ 否定」），
+   * 但此前**没有任何用例**——改成「未知当小窗口跳过」也不会红。
+   * 这里锁双向：未知被放行；而**声明了**小窗口的同规模请求被跳过（对照组）。
+   */
+  it('★★ 候选未声明 contextWindow ⇒ 长请求仍要试它（未知 ≠ 否定），声明了小窗口的才跳过', async () => {
+    const called: string[] = []
+    const ctx = {
+      logger: { warn: () => {}, info: () => {}, error: () => {} },
+      llm: {
+        listProviders: () => [{ id: 'doubao', name: 'doubao' }, { id: 'workbuddy', name: 'workbuddy' }],
+        listModels: async (provider: string) => provider === 'doubao'
+          ? [{ id: 'person-glm-5-3-flash-261111', name: 'GLM 5.3 Flash' }]
+          : [{ id: 'glm-5.3-flash', name: 'GLM-5.3-Flash' }],
+        // doubao 不给 `context`（未知）；workbuddy 给 1M
+        resolveModelInfo: async (provider: string, id: string) => (provider === 'doubao'
+          ? { provider, id }
+          : { provider, id, context: { contextWindow: 1_000_000 } }),
+        stream: (opts: { provider: string; model: string }) => {
+          called.push(`${opts.provider}/${opts.model}`)
+          return (async function* () {
+            yield { type: 'text-delta', index: 0, text: 'ok' }
+            yield { type: 'finish', reason: { kind: 'stop' } }
+          })()
+        },
+      },
+    } as never
+    const adapter = new AggregateAdapter(ctx, {
+      accountPool: makePool(),
+      expiryProbe: async (provider: string) => (provider === 'doubao' ? 100 : 200),
+    })
+    await warmCatalog(adapter)
+    const prepared = await adapter.prepareCall(AGGREGATE_PROVIDER, 'glm-5-3-flash')
+    for await (const _ of prepared.stream({
+      provider: AGGREGATE_PROVIDER,
+      model: 'glm-5-3-flash',
+      messages: [{ role: 'user', content: [{ type: 'text', text: 'x'.repeat(1_200_000) }] }] as never,
+    } as never)) {
+    }
+    expect(called, '未知窗口的候选必须留在候选表里').toContain('doubao/person-glm-5-3-flash-261111')
+  })
+
+  it('★★ 只剩一个候选时预过滤整体不生效（唯一候选永不被自己的窗口排除）', async () => {
+    const called: string[] = []
+    const ctx = {
+      logger: { warn: () => {}, info: () => {}, error: () => {} },
+      llm: {
+        listProviders: () => [{ id: 'doubao', name: 'doubao' }],
+        listModels: async () => [{ id: 'person-glm-5-3-flash-261111', name: 'GLM 5.3 Flash' }],
+        resolveModelInfo: async (provider: string, id: string) => ({
+          provider, id, context: { contextWindow: 128_000 },
+        }),
+        stream: (opts: { provider: string; model: string }) => {
+          called.push(`${opts.provider}/${opts.model}`)
+          return (async function* () {
+            yield { type: 'text-delta', index: 0, text: 'ok' }
+            yield { type: 'finish', reason: { kind: 'stop' } }
+          })()
+        },
+      },
+    } as never
+    const adapter = new AggregateAdapter(ctx, { accountPool: makePool(), expiryProbe: async () => 100 })
+    await warmCatalog(adapter)
+    const prepared = await adapter.prepareCall(AGGREGATE_PROVIDER, 'glm-5-3-flash')
+    for await (const _ of prepared.stream({
+      provider: AGGREGATE_PROVIDER,
+      model: 'glm-5-3-flash',
+      messages: [{ role: 'user', content: [{ type: 'text', text: 'x'.repeat(1_200_000) }] }] as never,
+    } as never)) {
+    }
+    expect(called, '唯一候选被自己的窗口过滤掉 = 直接 0 候选').toEqual(['doubao/person-glm-5-3-flash-261111'])
+  })
+
+  it('★ 边界：估算值**恰好等于**窗口时不得过滤（判据是严格大于）', () => {
+    // 估算器对消息结构还有 2 token 的角色开销 ⇒ 不写死数值，直接拿返回值当窗口
+    const exact = estimateAggregateInputTokens({
+      messages: [{ role: 'user', content: [{ type: 'text', text: 'a'.repeat(400) }] }] as never,
+    })
+    expect(exact).toBeGreaterThan(0)
+    const at = new AggregateAdapter({ logger: { warn: () => {} } } as never, { accountPool: makePool() } as never)
+    const target = { provider: 'x', realId: 'y', contextWindow: exact } as never
+    const fits = (at as unknown as {
+      exceedsCandidateWindow: (t: never, e: number, n: number) => boolean
+    }).exceedsCandidateWindow(target, exact, 0)
+    expect(fits, '估算 == 窗口 属于「装得下」').toBe(false)
+    const over = (at as unknown as {
+      exceedsCandidateWindow: (t: never, e: number, n: number) => boolean
+    }).exceedsCandidateWindow(target, exact + 1, 0)
+    expect(over).toBe(true)
+  })
+
+  it('★ 全部候选都装不下时必须留一条 warn（否则用户只看到 N 条上游报错）', async () => {
+    const warns: string[] = []
+    const ctx = {
+      logger: { warn: (m: string) => warns.push(m), info: () => {}, error: () => {} },
+      llm: {
+        listProviders: () => [{ id: 'doubao', name: 'doubao' }, { id: 'today', name: 'today' }],
+        listModels: async (provider: string) => (provider === 'doubao'
+          ? [{ id: 'person-glm-5-3-flash-261111', name: 'GLM 5.3 Flash' }]
+          : [{ id: 'glm-5.3-flash', name: 'GLM-5.3-Flash' }]),
+        resolveModelInfo: async (provider: string, id: string) => ({
+          provider, id, context: { contextWindow: 128_000 },
+        }),
+        stream: () => (async function* () {
+          yield { type: 'text-delta', index: 0, text: 'ok' }
+          yield { type: 'finish', reason: { kind: 'stop' } }
+        })(),
+      },
+    } as never
+    const adapter = new AggregateAdapter(ctx, {
+      accountPool: makePool(),
+      expiryProbe: async (provider: string) => (provider === 'doubao' ? 100 : 200),
+    })
+    await warmCatalog(adapter)
+    const prepared = await adapter.prepareCall(AGGREGATE_PROVIDER, 'glm-5-3-flash')
+    for await (const _ of prepared.stream({
+      provider: AGGREGATE_PROVIDER,
+      model: 'glm-5-3-flash',
+      messages: [{ role: 'user', content: [{ type: 'text', text: 'x'.repeat(1_200_000) }] }] as never,
+    } as never)) {
+    }
+    expect(warns.some(m => m.includes('都偏小')), `应提示「全部候选窗口都偏小」，实际：${warns.join(' | ')}`)
+      .toBe(true)
+  })
+
+  it('所有候选窗口都小于估算值时绝不清空候选表，仍按原序派发', async () => {
+    const called: string[] = []
+    const ctx = {
+      logger: { warn: () => {}, info: () => {}, error: () => {} },
+      llm: {
+        listProviders: () => [{ id: 'doubao', name: 'doubao' }, { id: 'today', name: 'today' }],
+        listModels: async (provider: string) => provider === 'doubao'
+          ? [{ id: 'person-glm-5-3-flash-261111', name: 'GLM 5.3 Flash' }]
+          : [{ id: 'glm-5.3-flash', name: 'GLM-5.3-Flash' }],
+        resolveModelInfo: async (provider: string, id: string) => ({
+          provider,
+          id,
+          context: { contextWindow: 128_000 },
+        }),
+        stream: (opts: { provider: string; model: string }) => {
+          called.push(`${opts.provider}/${opts.model}`)
+          return (async function* () {
+            yield { type: 'text-delta', index: 0, text: 'ok' }
+            yield { type: 'finish', reason: { kind: 'stop' } }
+          })()
+        },
+      },
+    } as never
+    const adapter = new AggregateAdapter(ctx, {
+      accountPool: makePool(),
+      expiryProbe: async (provider: string) => (provider === 'doubao' ? 100 : 200),
+    })
+    await warmCatalog(adapter)
+    const prepared = await adapter.prepareCall(AGGREGATE_PROVIDER, 'glm-5-3-flash')
+    for await (const _ of prepared.stream({
+      provider: AGGREGATE_PROVIDER,
+      model: 'glm-5-3-flash',
+      messages: [{ role: 'user', content: [{ type: 'text', text: 'x'.repeat(1_000_000) }] }] as never,
+    } as never)) {
+    }
+    expect(called).toEqual(['doubao/person-glm-5-3-flash-261111'])
+  })
+
+  it('声明大窗口但实测抛 CONTEXT_WINDOW_EXCEEDED 的候选在 TTL 内对同等及以上长度自动避让，短请求不受影响', async () => {
+    const called: string[] = []
+    let fakeNow = 10_000
+    const ctx = {
+      logger: { warn: () => {}, info: () => {}, error: () => {} },
+      llm: {
+        listProviders: () => [{ id: 'trae', name: 'trae' }, { id: 'workbuddy', name: 'workbuddy' }],
+        listModels: async () => [{ id: 'glm-5.3-flash', name: 'GLM-5.3-Flash' }],
+        resolveModelInfo: async (provider: string, id: string) => ({
+          provider,
+          id,
+          context: { contextWindow: 1_000_000 },
+        }),
+        stream: (opts: { provider: string; model: string }) => {
+          called.push(`${opts.provider}/${opts.model}`)
+          if (opts.provider === 'trae') {
+            return (async function* () {
+              yield {
+                type: 'finish',
+                reason: {
+                  kind: 'error',
+                  failure: { code: 'CONTEXT_WINDOW_EXCEEDED', message: 'too long', status: 413 },
+                },
+              }
+            })()
+          }
+          return (async function* () {
+            yield { type: 'text-delta', index: 0, text: 'ok' }
+            yield { type: 'finish', reason: { kind: 'stop' } }
+          })()
+        },
+      },
+    } as never
+    const adapter = new AggregateAdapter(ctx, {
+      accountPool: makePool(),
+      expiryProbe: async (provider: string) => (provider === 'trae' ? 100 : 200),
+      now: () => fakeNow,
+    })
+    await warmCatalog(adapter)
+    const prepared = await adapter.prepareCall(AGGREGATE_PROVIDER, 'glm-5-3-flash')
+
+    for await (const _ of prepared.stream({
+      provider: AGGREGATE_PROVIDER,
+      model: 'glm-5-3-flash',
+      messages: [{ role: 'user', content: [{ type: 'text', text: 'x'.repeat(800_000) }] }] as never,
+    } as never)) {
+    }
+    expect(called).toEqual(['trae/glm-5.3-flash', 'workbuddy/glm-5.3-flash'])
+
+    called.length = 0
+    for await (const _ of prepared.stream({
+      provider: AGGREGATE_PROVIDER,
+      model: 'glm-5-3-flash',
+      messages: [{ role: 'user', content: [{ type: 'text', text: 'x'.repeat(840_000) }] }] as never,
+    } as never)) {
+    }
+    expect(called).toEqual(['workbuddy/glm-5.3-flash'])
+
+    called.length = 0
+    for await (const _ of prepared.stream({
+      provider: AGGREGATE_PROVIDER,
+      model: 'glm-5-3-flash',
+      messages: [{ role: 'user', content: [{ type: 'text', text: 'short' }] }] as never,
+    } as never)) {
+    }
+    expect(called).toEqual(['trae/glm-5.3-flash', 'workbuddy/glm-5.3-flash'])
+
+    called.length = 0
+    fakeNow += AGGREGATE_CONTEXT_OVERFLOW_TTL_MS + 1
+    for await (const _ of prepared.stream({
+      provider: AGGREGATE_PROVIDER,
+      model: 'glm-5-3-flash',
+      messages: [{ role: 'user', content: [{ type: 'text', text: 'x'.repeat(840_000) }] }] as never,
+    } as never)) {
+    }
+    expect(called).toEqual(['trae/glm-5.3-flash', 'workbuddy/glm-5.3-flash'])
   })
 })

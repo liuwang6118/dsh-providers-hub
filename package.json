@@ -1,6 +1,6 @@
 {
   "name": "dsh-providers-hub",
-  "version": "0.3.0-rc.2",
+  "version": "0.3.0-rc.33",
   "description": "DeepSeek Harness plugin: one hub for AI coding providers — account login, multi-account pools, silent credential refresh, credit claiming, and a local OpenAI-compatible gateway",
   "type": "module",
   "main": "lib/index.js",
@@ -98,7 +98,9 @@
     "test:e2e:accio-refresh": "cross-env DSH_ACCIO_REFRESH_E2E=1 DSH_ACCIO_REFRESH_E2E_CONFIRM=yes vitest run --config vitest.e2e.config.ts tests/e2e/accio-refresh-probe.e2e.spec.ts",
     "test:e2e:accio-image": "cross-env DSH_ACCIO_IMAGE_E2E=1 DSH_ACCIO_IMAGE_E2E_CONFIRM=yes vitest run --config vitest.e2e.config.ts tests/e2e/accio-image-probe.e2e.spec.ts",
     "test:e2e:deveco": "cross-env DSH_DEVECO_E2E=1 vitest run --config vitest.e2e.config.ts tests/e2e/deveco-chat-probe.e2e.spec.ts",
-    "test:e2e:doubao-image": "cross-env DSH_DOUBAO_IMAGE_E2E=1 DSH_DOUBAO_IMAGE_E2E_CONFIRM=yes vitest run --config vitest.e2e.config.ts tests/e2e/doubao-image-probe.e2e.spec.ts"
+    "test:e2e:doubao-image": "cross-env DSH_DOUBAO_IMAGE_E2E=1 DSH_DOUBAO_IMAGE_E2E_CONFIRM=yes vitest run --config vitest.e2e.config.ts tests/e2e/doubao-image-probe.e2e.spec.ts",
+    "test:e2e:trae-agent-task": "cross-env DSH_TRAE_E2E=1 DSH_TRAE_E2E_CONFIRM=yes vitest run --config vitest.e2e.config.ts tests/e2e/trae-agent-task-probe.e2e.spec.ts",
+    "test:e2e:qwenwork": "cross-env DSH_QWENWORK_E2E=1 DSH_QWENWORK_E2E_CONFIRM=yes vitest run --config vitest.e2e.config.ts tests/e2e/qwenwork.e2e.spec.ts"
   },
   "dsh": {
     "bundle": {
@@ -117,9 +119,9 @@
   },
   "peerDependencies": {
     "@deepseek-ai/cordis": "^4.0.2",
-    "@deepseek-ai/dsh-commands": "^0.1.2-rc.1 || ^0.1.7-rc.2 || ^0.2.0-rc.1 || ^0.2.1-rc.2 || ^0.2.2-rc.1 || ^0.3.0-rc.1",
-    "@deepseek-ai/dsh-credentials": "^0.1.2-rc.1 || ^0.1.7-rc.2 || ^0.2.0-rc.1 || ^0.2.1-rc.2 || ^0.2.2-rc.1 || ^0.3.0-rc.1",
-    "@deepseek-ai/dsh-llm": "^0.1.2-rc.1 || ^0.1.7-rc.2 || ^0.2.0-rc.1 || ^0.2.1-rc.2 || ^0.2.2-rc.1 || ^0.3.0-rc.1",
+    "@deepseek-ai/dsh-commands": "^0.1.2-rc.1 || ^0.1.7-rc.2 || ^0.2.0-rc.1 || ^0.2.1-rc.2 || ^0.2.2-rc.1 || ^0.3.0-rc.1 || ^0.4.0-alpha.1",
+    "@deepseek-ai/dsh-credentials": "^0.1.2-rc.1 || ^0.1.7-rc.2 || ^0.2.0-rc.1 || ^0.2.1-rc.2 || ^0.2.2-rc.1 || ^0.3.0-rc.1 || ^0.4.0-alpha.1",
+    "@deepseek-ai/dsh-llm": "^0.1.2-rc.1 || ^0.1.7-rc.2 || ^0.2.0-rc.1 || ^0.2.1-rc.2 || ^0.2.2-rc.1 || ^0.3.0-rc.1 || ^0.4.0-alpha.1",
     "@deepseek-ai/schemastery": "^3.18.4"
   },
   "dependencies": {

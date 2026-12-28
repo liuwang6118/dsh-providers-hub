@@ -586,9 +586,58 @@ if (noModelLeg) { …只落意图… } else if (req.enabled) { …打开… } el
   `api-normal.doubao.com/service/2/desktop/device_register/`——若重启 B 方案（DSH 冒充
   本地运行时），这些是逆向参照。
 
-## 6. 图片输入：官方页面上传 + `10052` 附件块（2026-12-17 实测接通）
+## 6. 图片输入：ImageX 纯 HTTP 上传 + `10052` 附件块（PR #277 起）
 
-### 6.1 协议与实现
+> **现状（2026-12-21，PR #277 起）**：图片上传已从「官方页面 + Chromium」换成
+> **纯 Node HTTP 四步协议**。下面 6.1 / 6.2 / 6.3 中关于 ChromiumSession / CDP /
+> 官方页面拖放 / 一次性 profile 的记述是 **旧 Chromium 路径的历史真机记录**，
+> 保留作协议取证，**不再对应当前实现**。
+
+### 6.0 现行实现：纯 Node HTTP 四步（PR #277）
+
+`uploadDoubaoImages(credential, images, { signal?, timeoutMs?, fetchImpl?, now? })`，
+默认 `fetch`，零新增依赖（只 `node:crypto`）：
+
+1. `POST https://www.doubao.com/alice/resource/prepare_upload`（`doubaoHeaders`：Cookie 只在这里）
+   → `data.service_id` + `data.upload_auth_token.{access_key,secret_key,session_token,current_time}`。
+   整批只调一次；`current_time` 与本地偏差 **严格 `> 60_000ms`** 才校正（双向：可拨快也可拨慢；
+   正好 60_000 按现语义**不校正**）。`current_time` 可为 ISO 串、数字秒或数字毫秒。
+2. `GET https://www.doubao.com/top/v1?Action=ApplyImageUpload&Version=2018-08-01&ServiceId=…&FileSize=…&FileExtension=…`，
+   `AWS4-HMAC-SHA256`（scope `…/cn-north-1/imagex/aws4_request`），签名头
+   `x-amz-date;x-amz-security-token`；带 Cookie / Referer / UA。响应给出
+   `UploadAddress.{SessionKey,UploadHosts[0],StoreInfos[0].{StoreUri,Auth}}`。
+3. `POST https://<UploadHost>/upload/v1/<StoreUri>`：`Authorization: <StoreInfo.Auth>`、
+   `Content-CRC32`、`Content-Type: application/octet-stream`、body 为源图原始字节；
+   **不带 Cookie、不带任何 `x-amz-*` 头**；`redirect: 'error'`。HTTP 200 且 JSON 对象
+   `code` 为数字（或纯数字字符串）`2000` / `0` 才算成功；字符串 `"4001"`、非 JSON、
+   空 body、其他 code 一律抛错且不 Commit。
+4. `POST https://www.doubao.com/top/v1?Action=CommitImageUpload&Version=2018-08-01&ServiceId=…`，
+   body `{"SessionKey":"…"}`（每张图各自的 SessionKey），签名头含
+   `x-amz-content-sha256`（= sha256(body)），带 Cookie / Referer / UA；返回
+   `Result.PluginResult[0].{ImageUri,ImageWidth,ImageHeight,ImageFormat}`，缺 ImageUri
+   回退 StoreUri。
+
+安全 / 健壮性约束（PR #277 补齐）：
+
+- 默认超时 `DOUBAO_IMAGE_UPLOAD_TIMEOUT_MS = 120_000`（恢复 PR 之前的旧值，PR 初版误降到
+  60_000 已回退），**整批共享一个** `AbortSignal.timeout`；外部 `options.signal` 经
+  `AbortSignal.any` 合并。内部超时包装为带阶段名（准备凭据 / 申请第 N 张 / 上传第 N 张 /
+  提交第 N 张）的 `TimeoutError`；外部取消原样抛出。e2e 探针不再默认覆盖 `timeoutMs`。
+- Apply 响应的 `UploadHosts[0]` 是不可信输入：只接受 https、无 userinfo、根路径、
+  无 query/hash、端口空或 443、非 IP 字面量、非 localhost，且后缀属于
+  `DOUBAO_IMAGE_UPLOAD_HOST_SUFFIXES`（`.snssdk.com` 等字节/火山同族域，真机抓包值为
+  `tos-lf-x.snssdk.com`）；未知域（如 `evil.example`）拒绝且不发 TOS 请求。
+  `StoreUri` 按 `/` 分段 `encodeURIComponent`，拒绝 `..` / `.` / 空段 / 控制字符 / `?` / `#` / `\`。
+  TOS fetch `redirect: 'error'`。
+- 错误文案只取 `msg` / `message` / ImageX `Message` 字段并截断 200，不拼响应原文、不带 Cookie。
+- 未改项（后续真机确认）：AWS4 签名口径保持原样（`host` / `content-type` 未签，作者真机 200
+  已接受）；`DOUBAO_CHROMIUM_VERSION` 保留 —— 只作 UA 指纹与 query 的
+  `chromium_version`，与启动浏览器无关；`tsconfig.tests.json` 白名单不含 doubao spec 属既有约定。
+- 守卫：`tests/unit/doubao-image.spec.ts` 固定签名向量（Apply GET / Commit POST）、TOS 安全属性、
+  多图隔离、时钟边界、超时阶段、SSRF 拒绝用例；14 个变异已逐一确认会变红。旧 Chromium 用例已
+  随实现删除，不再存在假 CDP 回归。
+
+### 6.1 协议与实现（旧 Chromium 路径 · 历史记录，2026-12-17）
 
 - 协议参照 [dsh-connect-doubao-plus](https://github.com/Chsw-CC/dsh-connect-doubao-plus)
   的 2026-12-06 抓包与 [dsh-doubao-client](https://github.com/sanmumu-325/dsh-doubao-client)
@@ -617,6 +666,8 @@ if (noModelLeg) { …只落意图… } else if (req.enabled) { …打开… } el
 
 ### 6.2 turn 与账号语义
 
+> 说明：本节多为现行 turn / 账号语义；其中「启动浏览器」等字句属于**旧 Chromium 路径**的历史描述。
+
 - prompt 和图片收集共用 `doubaoTurnPlan`：会话命中只收 delta 的活图；缓存失效 /
   条数不一致导致全量重放时，历史活图也重传。`collectImages` 递归工具结果并跳过
   `offloaded:true`，后者只留共享占位，不读已清理字节。
@@ -629,6 +680,9 @@ if (noModelLeg) { …只落意图… } else if (req.enabled) { …打开… } el
   同一 `sentMessageCount` 重发全量。图片后的纯文本续聊仍复用原 conversation。
 
 ### 6.3 真机记录与全量开放决定
+
+> 说明：下表是 **旧 Chromium 路径（2026-12-17）** 的真机识图记录（模型路由 / 四色判据仍有参考价值）；
+> 上传实现已被 PR #277 的纯 Node HTTP 路径取代。
 
 探针：`tests/e2e/doubao-image-probe.e2e.spec.ts`，256×256 四象限图
 （左上红 / 右上绿 / 左下蓝 / 右下白），直接驱动生产 `DoubaoAdapter`。
@@ -650,7 +704,9 @@ if (noModelLeg) { …只落意图… } else if (req.enabled) { …打开… } el
 
 离线回归：`tests/unit/doubao-image.spec.ts` 覆盖附件全字段、纯图片、多图 id、
 增量 / 全量回退、两种工具结果形状、offloaded、超限、上传失败不 chat、A→B 换号重传、
-同 session 并发，以及假 CDP 的 Cookie 顺序 / sessionId / 拖放 / 完成事件 / 清理。
+同 session 并发；**现行上传器**的签名字面向量 / TOS 安全属性 / 多图隔离 / 时钟边界 /
+超时阶段 / SSRF 拒绝用例见 §6.0。旧 Chromium 路径的假 CDP 的 Cookie 顺序 / sessionId /
+拖放 / 完成事件 / 清理用例已随实现删除（历史记录，仅存于本节上文）。
 
 ### 6.4 「客户端选任何豆包模型都不支持图片」的运行时取证
 
@@ -661,3 +717,133 @@ if (noModelLeg) { …只落意图… } else if (req.enabled) { …打开… } el
 页面刷新不会重载宿主模块，必须完整退出并重启 DSH，再重新选择模型（必要时新建会话）。
 截图中的 MiniMax M4 当时尚未开放；真实目录确认 key=`person-minimax-m4`，
 按本仓当前路由四色实测通过。最终已按用户要求取消整个豆包白名单。
+
+## 7. `item_id` 路由与模型选择（PR #279）
+
+### 7.1 目录字段与两个路由字段
+
+`brief_list` 的模型目录行可能带 `item_id`。`doubaoRemoteModels` 只统计**最终选中模式**
+（`modeId`：`1` = 对话、`3` = 工作任务）下的出现行：
+
+- `item_id` 接受 **number 或纯数字字符串**，统一转为 number；`0` 是合法编号，必须用
+  `??` 保留（改成 `||` 会错误回落到兜底编号）。
+- 只接受 `/^\d+$/` 且 `Number.isSafeInteger` 的值；小数、负数、非数字字符串、超出安全整数
+  范围的值一律视为无效。
+- 同一所选模式下，有效且去重后**恰好一个**值才采用；没有任何有效值（缺失 / 全部无效）或
+  出现多个不同有效值（冲突）时，`itemId` 为 `undefined`。
+
+请求体有两个路由字段，**同值**但类型不同：
+
+- `option.need_deep_think`：number；
+- `ext.use_deep_think`：该数字的 String 形式。
+
+取值：`remote.itemId ?? fallbackItemId`。兜底编号（`buildDoubaoChatBody`）：
+
+| 模式 | 条件 | 兜底值 |
+|---|---|---|
+| 工作任务（`modeId='3'`） | key `'5'` / `'9'` | `5` / `9` |
+| 工作任务（`modeId='3'`） | 其余 key | `10001`（旧的任务模式常量） |
+| 对话（`modeId='1'`） | key `'3'` 或显式 `reasoningEffort` | `3` |
+| 对话（`modeId='1'`） | 其余情况 | `0` |
+
+> ⚠️ **上表两行「对话模式」已失效**（2026-12-27，GitHub #331）：路由统一为工作模式后
+> 不再有 `modeId='1'` 的请求，兜底值按 **7.3** 的新表。
+
+### 7.3 ⚠️⚠️ 路由统一为工作模式（GitHub #331，2026-12-27）
+
+**改动**：所有豆包请求的四个路由字段统一为工作模式 ——
+`mode_id='3'` / `agent_mode=1` / `conversation_mode=2` / `ext.agent_mode='1'`。
+四处**必须同源**（目录、兜底表、目录外合成条目、请求体），否则面板显示的模式与实际请求不符：
+
+| 位置 | 变化 |
+|---|---|
+| `src/doubao-upstream.ts` `doubaoRemoteModels()` | 输出 `modeId` **恒为 `'3'`**；旧的「有唯一 `default_mode` 就用它，否则 chat 优先」推导**已删除** |
+| 同上 · 菜单识别 | 新增 `doubaoMenuModeOf()`：除 `mode_id` 外，还认 **`agent_mode === 1`** 与 **`default_conversation_mode === 'office'`** 两种工作菜单写法 |
+| 同上 · 选行 | 档位与 `item_id` **优先取工作模式行**；整条 key 无工作行时才回落到对话行（`'0'` / `'3'` 这类只存在于对话菜单的模型） |
+| `src/doubao-adapter.ts` `DOUBAO_FALLBACK_MODELS` | `'0'` / `'3'` 的 `modeId` 由 `'1'` 改为 `'3'`，并显式给 `itemId: 0` / `itemId: 3` |
+| 同上 `resolveRemoteModel()` | 目录外合成条目同样 `modeId: '3'`（仍保留 `synthesized: true`、不编造 `contextWindow`） |
+| 同上 `buildDoubaoChatBody()` | 路由四件套改成常量；`isTask` 分支删除 |
+
+**`need_deep_think` / `use_deep_think` 的兜底规则逐字保留**（这是另一套语义，别顺手改）：
+
+| 条件 | 兜底值 |
+|---|---|
+| key `0` / `3` / `5` / `9` | 自身 |
+| 其余 key（含目录外合成） | `10001` |
+
+⚠️ 对话模式那条「显式 `reasoningEffort` ⇒ `itemId=3`」的**特例已随模式统一消失** ——
+它本来就是给 `agent_mode=2` 的对话路由用的。
+
+**为什么必须加形状守卫**：模型行本身也可能带 `agent_mode`。`doubaoMenuModeOf()` 只在
+`model_item_key` 与 `item_list` **都不存在**时才把 `agent_mode===1` 当菜单信号，
+否则模型行会被误标成菜单节点，连带影响「引用项」判定与档位一致性比较。
+
+**变异验证**（三条各自独立变红，别当同义反复删掉）：
+
+| 变异 | 结果 |
+|---|---|
+| `modeId` 退回「唯一 default_mode / chat 优先」推导 | **7 failed** |
+| 删掉 `agent_mode` 菜单推断 | **1 failed**（判据是 `itemId` 取自哪个菜单 —— 只断言 `modeId` 会**恒真**） |
+| 请求体退回按 `remote.modeId` 二分 | **1 failed** |
+
+> ⚠️ 这些数字来自**作者真机抓包（Qwen 4 Max 文本 / 图片）**，仓内**没有**对应 fixture。
+> 单测里的目录、SSE 帧与图片 URI 全是**合成数据**，只能锁住代码语义，不是抓包证据。
+
+同一模式下，`default_model` 和 `support_models[]` 可能只引用模型键及菜单编号。
+仅含 `model_item_key` 和可选 `item_id` 的引用仍参与选路，但不参与思考档位的一致性比较。
+档位只取自所选模式的完整声明。没有完整声明、完整项缺少档位、显式关闭或声明冲突时，
+仍不公开档位。目录结构与实测对照见 [#279 的记录](https://github.com/iJetLi/dsh-providers-hub/pull/279#issuecomment-7926129861)。
+
+豆包声明的 `3 / 4 / 5 / 6 / 7` 分别对应 `low / medium / high / xhigh / max`
+（`6 → xhigh` 而不是 `extra_high` 是刻意取舍，已由文档与测试锁定）。
+网关直连（`/v1/chat/completions`、`/v1/responses`、`/v1/models`、`/v1/reasoning-efforts`）
+与聚合路由已按目标模型实际声明的档位翻译，原生数字字符串仍可直接指定。
+例如仅有 `3 / 5 / 6` 时，`medium` 同距取高落到 `5`，`max` 落到 `6`。
+其他渠道的数字 id 保持原义。
+
+**auto 自动路由当前不含 doubao**：`AUTO_PROVIDERS` = `codearts / loomy / zcode / buddy /
+workbuddy / marvis`，所以 `auto-adapter.ts` 里把 `target.provider` 传给
+`translateReasoningEffort` 的那处透传是**前瞻**，对所有现有 auto 目标行为等价（保留它：
+通用正确、将来接 doubao 时就位）。将来把 doubao 加入 `AUTO_PROVIDERS` 时还要处理
+gateway → `jet-hub-auto` 一层看到的 provider 是 `jet-hub-auto`（不是 `doubao`）的问题
+⇒ 需另想办法，不能只靠这处透传。
+
+**已知边界 / follow-up**（本次不改行为）：
+
+- `doubaoRemoteModels` 的 `referenceOnly` 是白名单启发式：own keys 只认
+  `model_item_key` / `item_id`。上游给引用项加任何新字段（`name` / `sort` / `tag_list`…）
+  它就不再算引用 ⇒ 被当作完整声明、因无档位把整组档位抑制（fail-closed，方向安全但旧病复发）。
+- `sameEfforts` 用 `JSON.stringify` 比较各完整声明的档位，对 key 顺序敏感：
+  内容相同但 key 顺序不同会判冲突并隐藏档位（保守，刻意不改比较实现）。
+- `reasoning-default.ts` 的 `strongestDeclaredEffort` / `weakestThinkingEffort` 与
+  `session-title.ts` 仍不认豆包数字 id（`reasoningRankOf('3')` 为 `undefined`）⇒
+  恢复档位后「默认最强档」与标题降档对 doubao 还不生效，属 follow-up。
+
+### 7.2 切换模型重建会话、`model_choice` 拦截与清缓存
+
+- 会话缓存条目新增 `modelKey`（写入时为 `remote.key`）。读缓存时
+  `cachedConversation?.modelKey !== remote.key` 即视为未命中：请求带
+  `conversation_id: ''`、`need_create_conversation: true`，并全量重发 system、全部历史、
+  工具契约与历史活图（旧图重新上传）。同 key 命中则只发增量，不重发 system / 旧消息
+  （工具契约签名不变时也不重发）/ 旧图。
+- `model_choice` 只从 `STREAM_CHUNK` 的 `patch_op[].patch_value.ext.model_choice` 读取
+  非空字符串；后值覆盖前值，大小写敏感。
+- 仅当所选模型 key 以 `person-` 开头、且本轮最终 `model_choice === 'default'` 时：
+  在交付任何 chunk 前删除该会话缓存并抛 `INVALID_RESPONSE`（零 chunk 交付）。内置模型
+  （如 `9`）不拦截，有测试。
+- 该 throw 位于 `for (const slot of slots)` 循环内且未被捕获，因此**不换号**。抛错时上游
+  已收下本轮 user 消息（ACK 一到就写过缓存），本地只清缓存；下一轮以空会话重建 —— 与
+  既有 `718013001` 的处置同型。
+
+### 7.3 待作者真机确认 / 后续（本轮未改行为）
+
+- **`model_choice` 只有一条读取路径**：`STREAM_CHUNK → patch_op[] → patch_value.ext.model_choice`。
+  若上游在 notify / ack / 其它层级下发，会被漏掉；当前末值覆盖、大小写敏感。缺真实帧证据，
+  不盲扩。
+- **`itemId` + 显式 `reasoningEffort` 组合**：合成探针（modeId `3` + itemId `10002` +
+  efforts 含 `7` + 显式 effort `'7'`）结果是 `need_deep_think=10002`、
+  `use_deep_think='10002'`，且 `conversation_init_ext` / `model_config` /
+  `aggregate_params` 三处 `reasoning_effort='7'`。当前锁定语义为「`itemId` 驱动路由、
+  档位独立校验」；若作者真机显示带档位时 `itemId` 会破坏档位，再另行修改。
+- 作者环境报告的 2 条 `rail-pinned-aggregate` 失败（`Intl.Collator collation=default`）
+  是其 Node 缺 full-icu 的环境项；本机 39 passed，**不为它 skip 测试**。

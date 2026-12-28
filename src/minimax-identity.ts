@@ -20,7 +20,7 @@
  * 只需 Bearer —— **不需要**官方客户端那套 `yy` / `x-timestamp` / `x-signature` 签名头
  * （该签名只用于每日签到端点，见 `src/minimax-signin.ts`）。
  *
- * ## ⚠️⚠️ 判据为什么落在 `name` 非空，而不是 `statusInfo` 无错码
+ * ## ⚠️⚠️ 判据为什么落在 `name` 非空 **或** `realUserID` 可采信（非空且非哨兵 `"0"`），而不是 `statusInfo` 无错码
  *
  * 两站的**参数缺失失败形态完全不同**（实测矩阵）：
  *
@@ -31,33 +31,25 @@
  * | 缺 `device_platform=web` | 400、`code=2` | 400、`code=2` |
  *
  * ⇒ 只看 `statusInfo.code === 0` 时，**国际站缺 `biz_id` 会被判成功**，
- *   而它给出的是空名字 —— 显示空白比显示内部 id 更糟。
- * ⇒ 故判据是 **`userInfo.name` 非空**（且 `statusInfo` 无错码，作为国内站那道）。
+ *   而它给出的是空名字 + `realUserID="0"` —— 显示空白比显示内部 id 更糟。
+ * ⇒ 故判据拆成两条（且 `statusInfo` 无错码，作为国内站那道）：
+ *   `userInfo.name` 非空（展示名可用），**或** `userInfo.realUserID` 非空且非哨兵 `"0"`
+ *   （合法账号上游偶发返回空昵称，但身份仍可采信，issue #275）。
  *
- * ## ⚠️⚠️ 国际站必须带 `X-Forwarded-For`
+ * ## ⚠️⚠️ 国际站可能被地理路由
  *
  * `agent.minimax.io` 对**所有**路径按请求来源 IP 的**国别**返 `307 → agent.minimaxi.com`
- * （Akamai 判定，见 `src/minimax.ts` 的 `withMinimaxXff`）。大陆出口**恒 307**，
- * 而 fetch 跨 origin 跟随会剥掉 `Authorization` ⇒ 第二跳无凭据 ⇒ **401**。
+ * （Akamai 判定）。大陆出口**恒 307**，而 fetch 跨 origin 跟随会剥掉
+ * `Authorization` ⇒ 第二跳无凭据 ⇒ **401**。
  *
- * 实测（2026-10-23，本机真实国际站凭据）：
- *
- * ```
- * 仅 Bearer            → 307 → agent.minimaxi.com → 401
- * XFF=114.114.114.114  → 307 → 同上 → 401        ← 中国 IP 照样被踢
- * XFF=8.8.8.8 / 1.1.1.1 → 200（不重定向）name="8fsmz"   ✅
- * ```
- *
- * ⇒ 传输必须走 `minimaxFetch`（它保凭据跟随重定向 + 传输级重试），
- *   头必须经 `minimaxHeadersFor`（**只对国际站**附 XFF）。
+ * ⇒ 传输必须走 `minimaxFetch`（它保凭据跟随重定向 + 传输级重试）。
  *
  * ⚠️ **拿不到身份不是错误**：昵称是展示信息，失败一律返回 `undefined`，
  *    由调用方退回内部 id（与 qoder 的 `fetchQoderUserNickname` 同原则）。
  */
 
 import type { MinimaxCredential } from './minimax.js'
-import { minimaxFetch } from './minimax.js'
-import { minimaxHeadersFor } from './minimax.js'
+import { minimaxFetch, minimaxHeaders } from './minimax.js'
 import type { MinimaxProduct } from './minimax-product.js'
 
 /**
@@ -79,8 +71,11 @@ const MINIMAX_USERINFO_TIMEOUT_MS = 8_000
 
 /** 读到的账号身份。 */
 export interface MinimaxUserIdentity {
-  /** 展示用账号名（**保证非空** —— 空名一律判为「没读到」）。 */
-  name: string
+  /**
+   * 展示用账号名（可能缺失：合法账号上游偶发返回空昵称，此时靠可采信的
+   * `realUserId` 放行身份；为空时省略该键，调用方应保留原昵称或走回退）。
+   */
+  name?: string
   /** 上游 `userID`（排障用；不用于展示，因为它同样不可读作人话）。 */
   userId?: string
   /**
@@ -114,8 +109,9 @@ function recordOf(value: unknown): Record<string, unknown> | undefined {
  *
  * ⚠️ **`statusInfo` 有非零 `code` ⇒ 直接判取不到**：国内站缺 `biz_id` 就是
  *    靠这一条拦住的（`code=1200019` 且 `userInfo` 整块缺失）。
- *    而国际站那条 `code=0` 的坏数据由下面的 **`name` 非空** 拦住 ——
- *    两道判据缺一不可（各挡一个站）。
+ *    而国际站那条 `code=0` 的坏数据由下面的 **`name` 非空 或 `realUserID` 可采信**
+ *    （非空且非哨兵 `"0"`）拦住 —— 缺 `biz_id` 时两者都不满足，仍被拒绝；
+ *    合法账号上游偶发返回空昵称时，可采信的 `realUserID` 也能放行（issue #275）。
  */
 export function parseMinimaxUserIdentity(payload: unknown): MinimaxUserIdentity | undefined {
   const root = recordOf(payload)
@@ -135,17 +131,20 @@ export function parseMinimaxUserIdentity(payload: unknown): MinimaxUserIdentity 
   const userInfo = recordOf(data?.userInfo) ?? recordOf(root.userInfo)
   if (userInfo === undefined) return undefined
 
-  // ③ 判据核心：**name 非空**。国际站缺 `biz_id` 时 code 是 0 但 name 为空，
-  //    这一条是唯一能拦住它的判据（见模块头矩阵）。
+  // ③ 判据拆成两条（issue #275，同时保住 IKP8UA）：
+  //    - `name` 非空 ⇒ 展示名可用；
+  //    - `realUserID` 非空且非哨兵 `"0"` ⇒ 身份可采信（即使上游昵称为空）。
+  //    国际站缺 `biz_id=3` 的坏数据为 `name=""` 且 `realUserID="0"` ⇒ 两条都不满足，仍被拒绝。
   const name = nonEmptyString(userInfo.name)
-  if (name === undefined) return undefined
-
   const userId = nonEmptyString(userInfo.userID)
   const realUserId = nonEmptyString(userInfo.realUserID)
+  const trustedRealUserId = realUserId !== undefined && realUserId !== '0'
+  if (name === undefined && !trustedRealUserId) return undefined
+
   return {
-    name,
+    ...name === undefined ? {} : { name },
     ...userId === undefined ? {} : { userId },
-    ...realUserId === undefined ? {} : { realUserId },
+    ...trustedRealUserId ? { realUserId } : {},
   }
 }
 
@@ -154,15 +153,13 @@ export function parseMinimaxUserIdentity(payload: unknown): MinimaxUserIdentity 
  *
  * @param credential 凭据（只需 `access_token`）。
  * @param fetcher 注入的 fetch（单测用；缺省全局）。
- * @param product 产品（决定 `apiHost` 与**是否附 XFF**）。
- * @param xff 国际站绕地理分流用的来源 IP（用户设置值；国内站**忽略**）。
+ * @param product 产品（决定 `apiHost`）。
  * @returns 身份；**任何失败都返回 `undefined`**（不抛错）。
  */
 export async function fetchMinimaxUserIdentity(
   credential: MinimaxCredential,
   fetcher: typeof fetch = fetch,
   product: MinimaxProduct,
-  xff?: string,
 ): Promise<MinimaxUserIdentity | undefined> {
   const url = `${product.apiHost}${MINIMAX_USERINFO_PATH}${USERINFO_QUERY}`
   try {
@@ -171,11 +168,9 @@ export async function fetchMinimaxUserIdentity(
     //    ② **保凭据跟随 3xx**（国际站 307 到 `agent.minimaxi.com` 时，fetch 会自动
     //       剥掉 `Authorization` ⇒ 第二跳无凭据 ⇒ 401，真机实测过）；
     //    ③ `onGeoRoute` 观测点（本函数用不到，但走同一份实现才有该能力）。
-    // ⚠️ 头必须经 `minimaxHeadersFor`：**只对国际站**附 XFF。
-    //    给国内站附 XFF 是伪造来源（且对国内站无用）。
     const response = await minimaxFetch(url, () => ({
       method: 'GET',
-      headers: minimaxHeadersFor(credential, xff, product.id),
+      headers: minimaxHeaders(credential),
       signal: AbortSignal.timeout(MINIMAX_USERINFO_TIMEOUT_MS),
     }), { fetcher })
 

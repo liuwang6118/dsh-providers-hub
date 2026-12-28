@@ -1,0 +1,465 @@
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { createQwenworkTaskCheckin } from '../../src/qwenwork-tasks.js'
+
+const product: Parameters<typeof createQwenworkTaskCheckin>[0] = {
+  id: 'qwenwork',
+  origin: 'https://qwenwork.example.test',
+  gatewayBaseUrl: 'https://gateway.example.test',
+  userAgent: 'QwenWork/2.9.1 (Windows; x64)',
+}
+const credential = { access_token: 'test-access-token' }
+
+function jsonResponse(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } })
+}
+
+function makeRewardTask(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    task_id: 'rc_default',
+    name: '领取测试奖励',
+    task_type: 'REWARD_CLAIM',
+    task_status: 'ENABLED',
+    status: 'STARTED',
+    can_execute: true,
+    sold_out: false,
+    benefits: [{ benefit_type: 'POINTS', quantity: 50 }],
+    ...overrides,
+  }
+}
+
+afterEach(() => {
+  vi.unstubAllGlobals()
+  vi.restoreAllMocks()
+})
+
+describe('createQwenworkTaskCheckin', () => {
+  const ORIGIN = 'https://qwenwork.example.test'
+  const LIST_URL = `${ORIGIN}/api/marketing/v1/campaigns/task-center/tasks?include=task-center-presentation&defer_repeat_rewards=true&include_reward_claims=true`
+
+  function makeExecTask(id: string, overrides: Record<string, unknown> = {}): Record<string, unknown> {
+    return {
+      task_id: id,
+      title: '任务 ' + id,
+      task_type: 'EXECUTION',
+      task_status: 'ENABLED',
+      can_execute: true,
+      sold_out: false,
+      extra: null,
+      benefits: [{ benefit_type: 'POINTS', quantity: 30 }],
+      ...overrides,
+    }
+  }
+
+  interface MockPlan {
+    tasks?: unknown[]
+    listStatus?: number
+    listBody?: unknown
+    listThrow?: boolean
+    onList?: (callCount: number) => unknown
+    sessionCreatedAt?: string
+    detailMap?: Record<string, unknown>
+    detailStatusMap?: Record<string, number>
+    sessionStatus?: number
+    optionsOverride?: Record<string, unknown>
+  }
+
+  function makeHarness(plan: MockPlan) {
+    const calls: Array<{ url: string; init: RequestInit }> = []
+    let listCalls = 0
+    const spy = vi.fn(async (input: unknown, init?: RequestInit) => {
+      const url = String(input)
+      calls.push({ url, init: init ?? {} })
+      const method = init?.method ?? 'GET'
+      if (method !== 'GET') throw new Error('read-only module must never issue non-GET: ' + method + ' ' + url)
+      if (url === LIST_URL) {
+        listCalls += 1
+        if (plan.listThrow) throw new Error('network down')
+        if (plan.listStatus && plan.listStatus !== 200) return jsonResponse({ message: 'server error' }, plan.listStatus)
+        const fromHook = plan.onList?.(listCalls)
+        if (fromHook !== undefined) return jsonResponse(fromHook)
+        return jsonResponse(plan.listBody ?? { tasks: plan.tasks ?? [] })
+      }
+      if (url.includes('/api/chat-sessions/')) {
+        if (plan.sessionStatus && plan.sessionStatus !== 200) return jsonResponse({ message: 'error' }, plan.sessionStatus)
+        return jsonResponse({ created_at: plan.sessionCreatedAt ?? new Date(1_700_000_000_000).toISOString() })
+      }
+      if (url.includes('/api/marketing/tasks/')) {
+        const id = decodeURIComponent(url.split('/').pop()!)
+        const st = plan.detailStatusMap?.[id]
+        if (st && st !== 200) return jsonResponse({ message: 'error' }, st)
+        const detail = plan.detailMap?.[id]
+        if (detail !== undefined) return jsonResponse(detail)
+        return jsonResponse({ task_id: id, session_id: 'sess-' + id })
+      }
+      throw new Error('unexpected request: ' + method + ' ' + url)
+    })
+    const checkin = createQwenworkTaskCheckin(product, spy as unknown as typeof fetch, {
+      now: () => 1_700_000_000_000,
+      ...(plan.optionsOverride ?? {}),
+    })
+    return { checkin, spy, calls, posts: () => calls.filter((c) => (c.init.method ?? 'GET') !== 'GET') }
+  }
+
+  it('1) 缺 access_token → failed 且 fetch 零调用', async () => {
+    const h = makeHarness({ tasks: [makeExecTask('t1')] })
+    const res = await h.checkin.claim({})
+    expect(res).toEqual({ kind: 'failed', code: 401, message: '千问办公凭据缺少 access_token' })
+    expect(h.spy).not.toHaveBeenCalled()
+  })
+
+  it('2) 30 个可执行 EXECUTION：claim 零 POST，返回 inactive + actionRequired:true 提示去官方客户端', async () => {
+    const tasks = Array.from({ length: 30 }, (_, i) => makeExecTask(`t${i + 1}`))
+    const h = makeHarness({ tasks })
+    const res = await h.checkin.claim(credential, { accountId: 'acc-1' })
+    expect(res.kind).toBe('inactive')
+    if (res.kind === 'inactive') {
+      expect(res.actionRequired).toBe(true)
+      expect(res.message).toContain('官方客户端')
+    }
+    expect(h.posts()).toHaveLength(0)
+    expect(h.calls.every((c) => (c.init.method ?? 'GET') === 'GET')).toBe(true)
+  })
+
+  it('3) 无可执行任务（desktop 专属 / SHARE / EXTERNAL）→ 普通 inactive（无 actionRequired）、零 POST', async () => {
+    const h = makeHarness({
+      tasks: [
+        makeExecTask('t1', { extra: { allowed_platforms: ['desktop'] } }),
+        makeExecTask('t2', { task_type: 'SHARE' }),
+        makeExecTask('t3', { task_type: 'EXTERNAL' }),
+      ],
+    })
+    const res = await h.checkin.claim(credential)
+    expect(res.kind).toBe('inactive')
+    if (res.kind === 'inactive') expect(res.actionRequired).toBeFalsy()
+    expect(h.posts()).toHaveLength(0)
+  })
+
+  it('4) DISABLED / can_execute=false / sold_out=true / 已完成被跳过；allowed_platforms=[] 与含 web 视为可执行', async () => {
+    const h = makeHarness({
+      tasks: [
+        makeExecTask('dis', { task_status: 'DISABLED' }),
+        makeExecTask('cant', { can_execute: false }),
+        makeExecTask('sold', { sold_out: true }),
+        makeExecTask('done', { latest_execution_status: 'COMPLETED' }),
+        makeExecTask('emptyPlat', { extra: { allowed_platforms: [] } }),
+        makeExecTask('webPlat', { extra: { allowed_platforms: ['web', 'desktop'] } }),
+      ],
+    })
+    const res = await h.checkin.claim(credential)
+    expect(res.kind).toBe('inactive')
+    if (res.kind === 'inactive') expect(res.actionRequired).toBe(true)
+    expect(h.posts()).toHaveLength(0)
+  })
+
+  it('5) 列表 body.data.tasks 包裹格式可正常解析，仍返回 actionRequired 提示', async () => {
+    const h = makeHarness({ listBody: { data: { tasks: [makeExecTask('t1')] } } })
+    const res = await h.checkin.claim(credential)
+    expect(res.kind).toBe('inactive')
+    if (res.kind === 'inactive') expect(res.actionRequired).toBe(true)
+  })
+
+  it('6) 空任务列表 → inactive（无 actionRequired），零 POST', async () => {
+    const h = makeHarness({ tasks: [] })
+    const res = await h.checkin.claim(credential)
+    expect(res.kind).toBe('inactive')
+    if (res.kind === 'inactive') expect(res.actionRequired).toBeFalsy()
+    expect(h.posts()).toHaveLength(0)
+  })
+
+  it('7) 列表接口返回 500 → failed 且 code=500，零写请求', async () => {
+    const h = makeHarness({ listStatus: 500 })
+    const res = await h.checkin.claim(credential)
+    expect(res.kind).toBe('failed')
+    if (res.kind === 'failed') expect(res.code).toBe(500)
+    expect(h.posts()).toHaveLength(0)
+  })
+
+  it.each([401, 403])('8) 列表接口返回 %i → failed 且 code=%i（鉴权语义不丢），零写请求', async (status) => {
+    const h = makeHarness({ listStatus: status })
+    const res = await h.checkin.claim(credential)
+    expect(res.kind).toBe('failed')
+    if (res.kind === 'failed') {
+      expect(res.code).toBe(status)
+      expect(res.message).toContain(String(status))
+    }
+    expect(h.posts()).toHaveLength(0)
+  })
+
+  it('9) 列表请求抛异常 → failed 且 code=-1，零写请求', async () => {
+    const h = makeHarness({ listThrow: true })
+    const res = await h.checkin.claim(credential)
+    expect(res.kind).toBe('failed')
+    if (res.kind === 'failed') {
+      expect(res.code).toBe(-1)
+      expect(res.message).toContain('network down')
+    }
+    expect(h.posts()).toHaveLength(0)
+  })
+
+  it('10) 列表 doneToday >= 3 → already-claimed + coversToday:true，零 POST', async () => {
+    const h = makeHarness({
+      tasks: [
+        makeExecTask('d1', { latest_execution_status: 'COMPLETED', can_execute: false, completion_rewards: { points: 30 } }),
+        makeExecTask('d2', { latest_execution_status: 'COMPLETED', can_execute: false, completion_rewards: { points: 30 } }),
+        makeExecTask('d3', { latest_execution_status: 'COMPLETED', can_execute: false, completion_rewards: { points: 30 } }),
+        makeExecTask('t4'),
+      ],
+    })
+    const res = await h.checkin.claim(credential)
+    expect(res).toEqual({ kind: 'already-claimed', message: '今日 3 个任务奖励已全部领取（今日任务额度已满）', coversToday: true })
+    expect(h.posts()).toHaveLength(0)
+  })
+
+  it('11) 服务端显式 daily_limit_reached:true → already-claimed，零 POST', async () => {
+    const h = makeHarness({ listBody: { daily_limit_reached: true, tasks: [makeExecTask('t1')] } })
+    const res = await h.checkin.claim(credential)
+    expect(res.kind).toBe('already-claimed')
+    expect(h.posts()).toHaveLength(0)
+  })
+
+  it('12) 3 个已完成的 REWARD_CLAIM 不计入 EXECUTION 额度 → 仍可执行 → inactive + actionRequired', async () => {
+    const h = makeHarness({
+      tasks: [
+        makeRewardTask({ task_id: 'rc1', status: 'COMPLETED' }),
+        makeRewardTask({ task_id: 'rc2', status: 'COMPLETED' }),
+        makeRewardTask({ task_id: 'rc3', status: 'COMPLETED' }),
+        makeExecTask('t1'),
+      ],
+    })
+    const res = await h.checkin.claim(credential)
+    expect(res.kind).toBe('inactive')
+    if (res.kind === 'inactive') expect(res.actionRequired).toBe(true)
+  })
+
+  it('13) 今日已完成 1 个、其余不可执行（executable 为空）→ 普通 inactive、零 POST', async () => {
+    const h = makeHarness({
+      tasks: [
+        makeExecTask('done1', { latest_execution_status: 'COMPLETED', can_execute: false, completion_rewards: { points: 30 } }),
+        makeExecTask('desktop1', { extra: { allowed_platforms: ['desktop'] } }),
+      ],
+    })
+    const res = await h.checkin.claim(credential)
+    expect(res.kind).toBe('inactive')
+    if (res.kind === 'inactive') expect(res.actionRequired).toBeFalsy()
+    expect(h.posts()).toHaveLength(0)
+  })
+
+  it('14) 跨零点历史 COMPLETED 任务（绑定昨天创建的会话）不误判今日已满 → claim 仍返回 actionRequired', async () => {
+    const nowMs = new Date('2026-12-26T10:00:00+08:00').getTime()
+    const yesterdayMs = new Date('2026-12-25T18:09:41.774+08:00').getTime()
+    const doneTask = (id: string) => makeExecTask(id, {
+      latest_execution_status: 'COMPLETED',
+      can_execute: false,
+      completion_rewards: { points: 30 },
+    })
+    const h = makeHarness({
+      tasks: [doneTask('old1'), doneTask('old2'), doneTask('old3'), makeExecTask('new1')],
+      sessionCreatedAt: new Date(yesterdayMs).toISOString(),
+      optionsOverride: { now: () => nowMs },
+    })
+    const res = await h.checkin.claim(credential)
+    expect(res.kind).toBe('inactive')
+    if (res.kind === 'inactive') expect(res.actionRequired).toBe(true)
+    expect(h.posts()).toHaveLength(0)
+  })
+
+  it('15) status() 绝不发出任何 POST 请求，并按 quotaFull 准确给出 coversToday', async () => {
+    const calls: Array<{ url: string; method: string }> = []
+    let listBody: unknown = { tasks: [makeExecTask('done1', { latest_execution_status: 'COMPLETED', can_execute: false }), makeExecTask('t1')] }
+    const spy = vi.fn(async (input: unknown, init?: RequestInit) => {
+      const method = init?.method ?? 'GET'
+      const url = String(input)
+      calls.push({ url, method })
+      if (method === 'POST') throw new Error('status() must never issue POST: ' + url)
+      if (url.includes('/api/chat-sessions/')) {
+        return jsonResponse({ created_at: new Date(1_700_000_000_000).toISOString() })
+      }
+      if (url.includes('/api/marketing/tasks/')) {
+        return jsonResponse({ session_id: 'sess-' + url.split('/').pop() })
+      }
+      return jsonResponse(listBody)
+    })
+    const checkin = createQwenworkTaskCheckin(product, spy as unknown as typeof fetch, { now: () => 1_700_000_000_000 })
+    const s1 = await checkin.status(credential)
+    expect(s1.active).toBe(true)
+    expect(s1.coversToday).toBe(false)
+    expect(s1.quotaFull).toBe(false)
+    expect(calls.some((c) => c.method === 'POST')).toBe(false)
+
+    listBody = { daily_limit_reached: true, tasks: [makeExecTask('t1')] }
+    const s2 = await checkin.status(credential)
+    expect(s2.coversToday).toBe(true)
+
+    listBody = {
+      tasks: [
+        makeExecTask('d1', { latest_execution_status: 'COMPLETED', can_execute: false }),
+        makeExecTask('d2', { status: 'COMPLETED', can_execute: false }),
+        makeExecTask('d3', { latest_execution_status: 'COMPLETED', can_execute: false }),
+        makeExecTask('d4-desktop', { latest_execution_status: 'COMPLETED', can_execute: false, extra: { allowed_platforms: ['desktop'] } }),
+      ],
+    }
+    const s3 = await checkin.status(credential)
+    expect(s3.quotaFull).toBe(true)
+    expect(s3.coversToday).toBe(true)
+    expect(s3.doneToday).toBe(4)
+
+    await expect(checkin.status({})).rejects.toThrow()
+  })
+
+  it('16) status() 跨零点历史 COMPLETED（会话昨天）→ doneToday=0、coversToday=false', async () => {
+    const nowMs = new Date('2026-12-26T10:00:00+08:00').getTime()
+    const yesterdayMs = new Date('2026-12-25T18:09:41.774+08:00').getTime()
+    const doneTask = (id: string) => makeExecTask(id, {
+      latest_execution_status: 'COMPLETED',
+      can_execute: false,
+      completion_rewards: { points: 30 },
+    })
+    const h = makeHarness({
+      tasks: [doneTask('old1'), doneTask('old2'), doneTask('old3'), makeExecTask('new1')],
+      sessionCreatedAt: new Date(yesterdayMs).toISOString(),
+      optionsOverride: { now: () => nowMs },
+    })
+    const st = await h.checkin.status(credential)
+    expect(st.doneToday).toBe(0)
+    expect(st.quotaFull).toBe(false)
+    expect(st.coversToday).toBe(false)
+  })
+
+  it('17) status() 详情查询失败保守降级：不计入 doneToday 且 diagnostics 非空', async () => {
+    const h = makeHarness({
+      tasks: [
+        makeExecTask('d1', { latest_execution_status: 'COMPLETED', can_execute: false, completion_rewards: { points: 30 } }),
+        makeExecTask('d2', { latest_execution_status: 'COMPLETED', can_execute: false, completion_rewards: { points: 30 } }),
+        makeExecTask('d3', { latest_execution_status: 'COMPLETED', can_execute: false, completion_rewards: { points: 30 } }),
+      ],
+      detailStatusMap: { d1: 500, d2: 500, d3: 500 },
+    })
+    const st = await h.checkin.status(credential)
+    expect(st.doneToday).toBe(0)
+    expect(st.quotaFull).toBe(false)
+    expect(st.coversToday).toBe(false)
+    expect(st.diagnostics?.length ?? 0).toBeGreaterThan(0)
+  })
+
+  it('18) status() 详情同时含顶层状态与 data 对象时顶层优先（顶层 COMPLETED 计完成）', async () => {
+    const h = makeHarness({
+      tasks: [
+        makeExecTask('d1', { latest_execution_status: 'COMPLETED', can_execute: false, completion_rewards: { points: 30 } }),
+      ],
+      detailMap: { d1: { latest_execution_status: 'COMPLETED', status: 'STARTED', data: { status: 'STARTED', session_id: 'sess-d1' } } },
+    })
+    const st = await h.checkin.status(credential)
+    expect(st.doneToday).toBe(1)
+    expect(st.coversToday).toBe(false)
+  })
+
+  it('19) status() 列表鉴权失败抛出；列表 500 抛出；会话查询失败保守降级', async () => {
+    const h401 = makeHarness({ listStatus: 401 })
+    await expect(h401.checkin.status(credential)).rejects.toThrow(/401/)
+    const h500 = makeHarness({ listStatus: 500 })
+    await expect(h500.checkin.status(credential)).rejects.toThrow(/500/)
+    const hSession = makeHarness({
+      tasks: [
+        makeExecTask('d1', { latest_execution_status: 'COMPLETED', can_execute: false, completion_rewards: { points: 30 } }),
+      ],
+      sessionStatus: 500,
+    })
+    const st = await hSession.checkin.status(credential)
+    expect(st.doneToday).toBe(0)
+    expect(st.diagnostics?.length ?? 0).toBeGreaterThan(0)
+  })
+
+  it('20) 固定种子属性测试（mulberry32，2000 轮）：claim 恒零 POST，coversToday:true 仅当今日完成满 3 或服务端满额信号', async () => {
+    function mulberry32(seed: number): () => number {
+      let a = seed >>> 0
+      return () => {
+        a = (a + 0x6d2b79f5) >>> 0
+        let t = a
+        t = Math.imul(t ^ (t >>> 15), t | 1)
+        t ^= t + Math.imul(t ^ (t >>> 7), t | 61)
+        return ((t ^ (t >>> 14)) >>> 0) / 4294967296
+      }
+    }
+    const rand = mulberry32(20261228)
+    const nowMs = 1_700_000_000_000
+    const todayIso = new Date(nowMs - 3600_000).toISOString()
+    const yesterdayIso = new Date(nowMs - 86_400_000).toISOString()
+    for (let iter = 0; iter < 2000; iter++) {
+      const taskCount = Math.floor(rand() * 8)
+      const tasks: Record<string, unknown>[] = []
+      const sessionCreated = new Map<string, string>()
+      let todayCompletedExpected = 0
+      for (let i = 0; i < taskCount; i++) {
+        const isReward = rand() < 0.25
+        const done = rand() < 0.4
+        const isYesterday = done && rand() < 0.4
+        const id = (isReward ? 'rc' : 'ex') + i
+        const sessionId = 'sess-' + id + '-' + iter
+        sessionCreated.set(sessionId, isYesterday ? yesterdayIso : todayIso)
+        if (done && !isReward && !isYesterday) todayCompletedExpected++
+        tasks.push({
+          task_id: id,
+          title: '任务' + id,
+          task_type: isReward ? 'REWARD_CLAIM' : 'EXECUTION',
+          task_status: 'ENABLED',
+          can_execute: !done,
+          sold_out: false,
+          status: done ? 'COMPLETED' : 'STARTED',
+          latest_execution_status: done ? 'COMPLETED' : undefined,
+          completion_rewards: done ? { points: 30 } : undefined,
+        })
+      }
+      const limitSignal = todayCompletedExpected >= 3 && rand() < 0.5
+      const spy = vi.fn(async (input: unknown, init?: RequestInit) => {
+        const url = String(input)
+        const method = init?.method ?? 'GET'
+        if (method !== 'GET') throw new Error('POST forbidden at iter ' + iter + ': ' + url)
+        if (url === LIST_URL) return jsonResponse(limitSignal ? { daily_limit_reached: true, tasks } : { tasks })
+        if (url.includes('/api/chat-sessions/')) {
+          const sid = decodeURIComponent(url.split('/').pop()!)
+          return jsonResponse({ created_at: sessionCreated.get(sid) ?? yesterdayIso })
+        }
+        if (url.includes('/api/marketing/tasks/')) {
+          const id = decodeURIComponent(url.split('/').pop()!)
+          return jsonResponse({ latest_execution_status: 'COMPLETED', session_id: 'sess-' + id + '-' + iter })
+        }
+        return jsonResponse({})
+      })
+      const checkin = createQwenworkTaskCheckin(product, spy as unknown as typeof fetch, { now: () => nowMs })
+      const res = await checkin.claim(credential)
+      const coversTrue = res.kind === 'already-claimed' ? (res.coversToday ?? true) : res.coversToday === true
+      if (coversTrue) {
+        expect(todayCompletedExpected >= 3 || limitSignal, 'T-P1 failed at iter ' + iter).toBe(true)
+      }
+      expect(res.kind === 'claimed').toBe(false)
+      const posts = spy.mock.calls.filter((c) => (c[1] as RequestInit | undefined)?.method === 'POST').length
+      expect(posts).toBe(0)
+    }
+  })
+
+  it('21) 任务中心请求统一带网关头（User-Agent / x-client-source / x-mule-language）', async () => {
+    const seen: Array<Record<string, string>> = []
+    const spy = vi.fn(async (_input: unknown, init?: RequestInit) => {
+      const headers: Record<string, string> = {}
+      new Headers(init?.headers).forEach((v, k) => { headers[k.toLowerCase()] = v })
+      seen.push(headers)
+      const url = String(_input)
+      if (url.includes('/task-center/tasks')) return jsonResponse({ tasks: [] })
+      return jsonResponse({})
+    })
+    const prod = { ...product, userAgent: 'QwenWork/2.9.1 (Windows; x64)' }
+    const checkin = createQwenworkTaskCheckin(prod, spy as unknown as typeof fetch)
+    await checkin.status(credential).catch(() => {})
+    expect(seen.length).toBeGreaterThan(0)
+    for (const h of seen) {
+      expect(h['user-agent']).toBe('QwenWork/2.9.1 (Windows; x64)')
+      expect(h['x-client-source']).toBe('desktop')
+      expect(h['x-mule-language']).toBe('zh-CN')
+    }
+  })
+
+  it('22) gatewayBaseUrl 缺失时直接抛错，绝不回退写死的默认地址', () => {
+    const prod = { id: 'qwenwork', origin: 'https://qwenwork.cn' } as unknown as Parameters<typeof createQwenworkTaskCheckin>[0]
+    expect(() => createQwenworkTaskCheckin(prod)).toThrow(/gatewayBaseUrl/)
+  })
+})
