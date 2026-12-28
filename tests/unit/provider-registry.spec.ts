@@ -146,11 +146,15 @@ it('共 24 条（23 个真渠道 + aggregate；codely 2026-10-22 已翻 channel:
   it('★ 真实排出的左栏顺序按显示名排序，与注册表声明序无关（复刻客户端排序口径，非源码断言）', async () => {
     // PR #276：左侧 rail 由 buildRailSections → compareRailNames 排序，不再消费
     // 声明序或 providerOrder（弹窗拖拽只影响弹窗）。真跑客户端的排序纯函数。
+    // ⚠️ 本 fork 定制：`PINNED_PROVIDER_IDS` 已清空、`PROVIDERS` 过滤掉 aggregate
+    //    ⇒ rail 的真实入参是「已过滤聚合的渠道列表」，`pinned` 恒为空。
+    //    与 `rail-pinned-aggregate.spec.ts` 的 RAIL_INPUT 同一口径。
+    const RAIL_INPUT = PROVIDER_REGISTRY.filter((d) => d.id !== 'aggregate')
     const { buildRailSections } = await import('../../plugin-src/client/provider-toggle.js')
-    const view = buildRailSections(PROVIDER_REGISTRY, {})
-    expect(view.pinned.map((p: { id: string }) => p.id)).toEqual(['aggregate'])
+    const view = buildRailSections(RAIL_INPUT, {})
+    expect(view.pinned.map((p: { id: string }) => p.id), '本 fork 清空了 PINNED_PROVIDER_IDS').toEqual([])
     const sorted = view.channels.map((p: { id: string }) => p.id)
-    const declared = PROVIDER_REGISTRY.filter((d) => d.id !== 'aggregate').map((d) => d.id)
+    const declared = RAIL_INPUT.map((d) => d.id)
     expect(sorted, `实际左栏顺序：${sorted.join(' → ')}`).not.toEqual(declared)
     expect(sorted).toHaveLength(declared.length)
     // Qoder 中国版必须排在 Qoder 之前（真实注册表的同名站点回归，F1）。

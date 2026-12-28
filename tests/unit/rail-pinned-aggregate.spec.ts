@@ -114,8 +114,9 @@ describe('侧栏按名称排序（纯逻辑）', () => {
   it('加载期间按显示名混排拼音、英文和数字，新增渠道无需写入手动顺序', () => {
     const next = [...rows, { id: 'new', label: '腾讯 Marvis' }]
     const view = buildRailSections(next, null)
-    expect(ids(view.pinned)).toEqual(['aggregate'])
-    expect(ids(view.channels)).toEqual(['a', 'b', 'c2', 'c10', 'd', 'new', 'z'])
+    // 本 fork 清空了 PINNED_PROVIDER_IDS ⇒ 聚合不再置顶，按「聚」的拼音首字母 j 落进渠道
+    expect(ids(view.pinned)).toEqual([])
+    expect(ids(view.channels)).toEqual(['a', 'b', 'c2', 'c10', 'd', 'aggregate', 'new', 'z'])
     expect(view.open).toEqual([])
     expect(view.closed).toEqual([])
   })
@@ -123,7 +124,7 @@ describe('侧栏按名称排序（纯逻辑）', () => {
   it('开关分组独立排序，不受注册顺序影响，也不改变注册表', () => {
     const status = { z: { closed: true }, b: { closed: true } }
     const view = buildRailSections(rows, status)
-    expect(ids(view.open)).toEqual(['a', 'c2', 'c10', 'd'])
+    expect(ids(view.open)).toEqual(['a', 'c2', 'c10', 'd', 'aggregate'])
     expect(ids(view.closed)).toEqual(['b', 'z'])
     expect(buildRailSections([...rows].reverse(), status)).toEqual(view)
     expect(rows[0].id).toBe('z')
@@ -142,13 +143,14 @@ describe('侧栏按名称排序（纯逻辑）', () => {
 })
 
 describe('侧栏按名称排序：真实 PROVIDER_REGISTRY 回归（F1）', () => {
-  const view = buildRailSections(PROVIDER_REGISTRY, {})
+  // 本 fork：rail 的真实入参是已过滤聚合的渠道列表（`PROVIDERS` 过滤掉 aggregate）
+  const view = buildRailSections(RAIL_INPUT, {})
   const sortedIds = view.channels.map((p: { id: string }) => p.id)
   const listIds = (list: readonly { id?: string }[]) => list.map((p) => p.id)
 
-  it('聚合置顶、普通渠道一个不少、数量不变式', () => {
-    expect(listIds(view.pinned)).toEqual(['aggregate'])
-    expect(view.channels).toHaveLength(PROVIDER_REGISTRY.length - 1)
+  it('定制后：置顶为空、普通渠道一个不少、数量不变式', () => {
+    expect(listIds(view.pinned), '本 fork 清空了 PINNED_PROVIDER_IDS').toEqual([])
+    expect(view.channels).toHaveLength(RAIL_INPUT.length)
     expect(listIds(view.channels)).not.toContain('aggregate')
     expect(listIds(view.open)).toEqual(sortedIds)
     expect(view.closed).toEqual([])
@@ -196,7 +198,7 @@ describe('侧栏按名称排序：真实 PROVIDER_REGISTRY 回归（F1）', () =
   })
 
   it('输入顺序（注册表声明序）不影响结果：逆序输入排出同一顺序', () => {
-    const reversed = buildRailSections([...PROVIDER_REGISTRY].reverse(), {})
+    const reversed = buildRailSections([...RAIL_INPUT].reverse(), {})
     expect(listIds(reversed.channels)).toEqual(sortedIds)
     // 排好序的相邻对比较器必须单调不增（≤ 0）——顺带锁住 compareRailNames 的导出契约。
     for (let i = 1; i < view.channels.length; i += 1) {

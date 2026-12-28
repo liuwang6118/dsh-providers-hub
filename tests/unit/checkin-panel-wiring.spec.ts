@@ -1256,13 +1256,16 @@ describe('provider.status 读失败：开关不得集体变灰（2026-11-09 审�
     await render({ rpcCall })
     const rows = findAll(node => typeof node.props?.['data-provider'] === 'string')
     const ids = rows.map(node => node.props['data-provider'])
-    expect(ids[0], '置顶的 aggregate 恒在最前').toBe('aggregate')
+    // ⚠️ 本 fork 定制：`PROVIDERS` 过滤掉 aggregate、`PINNED_PROVIDER_IDS` 清空
+    //    ⇒ 没有置顶块，首行是 `providerOrder` 的第一位（zcode）。
+    expect(ids[0], '本 fork 无置顶聚合；自定义顺序第一位在最前').toBe('zcode')
+    expect(ids, '聚合已被本 fork 的 PROVIDERS 过滤掉').not.toContain('aggregate')
     // 已打开段按 providerOrder：zcode → codearts
     expect(ids.indexOf('zcode'), '自定义顺序里 zcode 在 codearts 之前').toBeLessThan(ids.indexOf('codearts'))
     // 已关闭段（accio / buddy）同样按 providerOrder：buddy → accio
     expect(ids.slice(-2), '已关闭段也按自定义顺序').toEqual(['buddy', 'accio'])
     const selected = () => find(node => node.props?.role === 'tab' && node.props['aria-selected'] === true)
-    expect(subtreeContains(rows[1], selected()!)).toBe(true)
+    expect(subtreeContains(rows[0], selected()!)).toBe(true)
     selectCodeArts()
     await render({ rpcCall })
     expect(subtreeContains(find(node => node.props?.['data-provider'] === 'codearts')!, selected()!)).toBe(true)
