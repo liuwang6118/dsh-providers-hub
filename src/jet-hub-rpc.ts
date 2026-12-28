@@ -1458,7 +1458,12 @@ export async function collectClaimResults<TCredential = BuddyCredential, TProduc
           if (status !== null && !status.active) {
             outcome = { kind: 'inactive', message: '签到活动未开启' }
           } else if (status !== null && status.todayCheckedIn) {
-            outcome = { kind: 'already-claimed', message: '今天已签到' }
+            outcome = {
+              kind: 'already-claimed',
+              message: '今天已签到',
+              ...(status.actionRequired === true ? { actionRequired: true } : {}),
+              ...(status.taskProgress ? { taskProgress: status.taskProgress } : {}),
+            }
           } else {
             // 状态查询失败（status 为 null）时仍然尝试领取：
             // 无法确认不代表不能领，交给领取接口以响应体 code 定夺。
@@ -13268,8 +13273,9 @@ function registerJetHubEndpoints(
         // 与 provider.status 同级的轻量读取：池内进程内存副本，无任何 IO。
         const value: RpcGetProviderOrderResponse = {
           order: pool.providerOrder(),
-          // 与顺序一起回传（兼容字段）：旧客户端一次往返即可决定 rail 已关闭组怎么排；
-          // 当前客户端侧栏按显示名排序、不消费它（PR #276），仅弹窗用 order。
+          // 与顺序一起回传（兼容字段）：旧客户端一次往返即可决定 rail 已关闭组怎么排。
+          // ⚠️ 自 2026-12-28（Gitee #IL6FBH）起**侧栏也消费 `order`**（`buildRailSections`），
+          //    本字段只对旧客户端有意义。
           closedFollowsOrder: pool.closedProviderFollowsOrder(),
         }
         return { ok: true, value }
