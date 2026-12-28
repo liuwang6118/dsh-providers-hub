@@ -201,45 +201,39 @@ describe('jet-hub 全局统计带', () => {
   })
 
   /**
-   * ★★★ **`totalKnown === false` 的包不得计入「总积分」**（2026-11-13 审计 P1）。
+   * ★★★ **`totalKnown === false` 的包照常计入总积分，只在 tooltip 说明估算成分**
+   * （2026-12-22 用户决定，2026-12-28 因千问办公复现同一症状而恢复）。
    *
-   * ## 为什么这是 P1 而不是 P3
+   * 旧规则：只要有一个 `totalKnown: false` 的包 ⇒ 整格「总积分」退化成 `—`。
+   * 报障现场：接入 ModelScope（魔粒）后总积分变成 `—`；千问办公（qwenwork /
+   * qwenworkintl）的所有积分包同样是 `totalKnown: false`，复现了同一症状。
    *
-   * 这种包的上游只下发当前余额，`CreditPackage.total` 只是 `remaining` 的**冗余拷贝**
-   * （`src/credits.ts:211` 逐字写明「面板**不得**把两者并列显示 —— 否则每次消耗后都会
-   * 出现 `100/100 → 98/98` 这种『分母跟着余额跑』的假读数」，用户 2026-11-05 报障）。
-   * 统计带把「总积分」与「剩余积分」**并排**显示 ⇒ 只要池里有一个 `baizhi` /
-   * `monkeycode` 账号，两格数字就恒等，读起来像「一分没花」，把「额度告急」这条
-   * 唯一需要用户动作的信号抹掉。
+   * 新规则：照常计入 + 置 `totalEstimated` 与 `estimatedProviders`，tooltip 如实说明
+   * 「其中 N 个渠道上游只给当前余额、没有周期总额，这部分按当前余额计入」。
    *
-   * 产出点：`src/baizhi-credits.ts:419/439/459`、`src/monkeycode-credits.ts:533`。
-   *
-   * ⚠️ 判据为什么是「跳过」而不是「按 remaining 加」：后者会让总积分等于剩余，
-   *    即报障原状；也不是「加 0」—— 那会把「不可知」写成「没有额度」。
+   * ⚠️ 代价（如实登记）：这类包的 total 与 remaining 同值；若池里只有这类账号，
+   *    两格数字会相等（2026-11-05 报障过的「分母跟着余额跑」形态）。用户已知情。
    */
-  it('★★★ totalKnown:false 的包不计入总积分（否则两格恒等 = 假分母）', () => {
+  it('★★★ totalKnown:false 的包照常计入总积分，只在 tooltip 说明估算成分', () => {
     const fn = bodyOf('loadGlobalStats')
-    // ① 必须真的判了这个字段（删掉 = 报障原状）
+    // ① 必须真的判了这个字段（删掉 = 估算成分无痕，tooltip 无从说明）
     expect(
       fn,
-      '★★★ `pkg.totalKnown === false` 必须被排除在总积分求和之外 —— 这种包的 total'
-      + ' 只是 remaining 的拷贝，加进去会让「总积分」恒等于「剩余积分」（假分母）',
+      '★★★ `pkg.totalKnown === false` 必须被识别并标记为估算口径',
     ).toMatch(/pkg\?\.totalKnown\s*===\s*false/)
-    // ② 判据必须与 `totalCredits +=` 在**同一条 if 链**上（分开写可能先加后判）
-    expect(fn).toMatch(
-      /if\s*\(pkg\?\.totalKnown\s*===\s*false\)\s*\{\s*totalUnknown\s*=\s*true;\s*continue\s*\}/,
-    )
-    // ③ 跳过之后必须**真的把 totalCredits 的累加放在后面**（否则等于没跳过）
-    //
-    // ⚠️ 总额现在按单位分桶（`totalByUnit[unit] +=`），不再是一个标量
-    //    `totalCredits +=` —— 跨单位求和的修复见本文件末尾那条用例。
-    const skipAt = fn.indexOf('totalUnknown = true')
-    const addAt = fn.indexOf('totalByUnit[unit] +=')
-    expect(skipAt).toBeGreaterThan(-1)
-    expect(addAt, '总额的累加必须在跳过分支之后').toBeGreaterThan(skipAt)
-    // ④ 渲染侧：不可知时整格退化成 —（不能显示一个半成品数字）
+    // ② 不得再 `continue` 跳过（旧行为 = 报障原状：整格变 —）
+    expect(
+      fn,
+      '★★★ 不得再 `continue` 跳过这类包 —— 那正是「总积分变 —」的报障原状',
+    ).not.toMatch(/pkg\?\.totalKnown\s*===\s*false\)\s*\{\s*totalUnknown\s*=\s*true;\s*continue\s*\}/)
+    // ③ 必须置估算标记（供 tooltip 说明）
+    expect(fn).toMatch(/if\s*\(pkg\?\.totalKnown\s*===\s*false\)\s*\{\s*totalEstimated\s*=\s*true/)
+    // ④ 渲染侧：不得再因 totalUnknown 把整格退化成 —
     const render = bodyOf('renderGlobalStats')
-    expect(render).toMatch(/totalUnknownBlocked === true\)\s*return \{ text: '—', suffix: '' \}/)
+    expect(render, '不得再整格退化成 —').not.toMatch(/totalUnknownBlocked === true\)\s*return \{ text: '—', suffix: '' \}/)
+    // ⑤ 但估算说明必须出现在 tooltip（否则「数字怎么来的」就丢了）
+    expect(render, 'tooltip 必须说明估算成分').toMatch(/estimatedTitle/)
+    expect(render).toMatch(/totalEstimated === true/)
   })
 
   /**

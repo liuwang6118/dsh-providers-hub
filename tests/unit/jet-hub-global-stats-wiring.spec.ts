@@ -26,7 +26,7 @@ import { describe, expect, it, vi } from 'vitest'
  * |---|---|---|---|
  * | A | 100 | `{total: 500, active: true}` | 总 +500 / 剩余 +100 |
  * | B | 200 | `{total: 900, active: false}` | 总 **+0**（失效包不算）/ 剩余 +200 |
- * | C | 300 | `{total: 400, totalKnown: false}` | 总 **+0**（假分母不算）/ 剩余 +300 |
+ * | C | 300 | `{total: 400, totalKnown: false}` | 总 **+400**（估算口径照常计入）/ 剩余 +300 |
  * | D | `null`（读失败） | — | `creditsPartial = true` |
  *
  * ⚠️ 三个包的总 `total` 分别是 500 / 900 / 400，**两两不同且都不等于 0**
@@ -115,7 +115,9 @@ type Stats = {
   remainingByUnit: UnitBuckets | null
   creditsLoading: boolean
   creditsPartial: boolean
-  totalUnknown?: boolean
+  /** ⚠️ 2026-12-22：`totalUnknown` 已被 `totalEstimated` 取代（不再整格退化）。 */
+  totalEstimated?: boolean
+  estimatedProviders?: number
 }
 
 /**
@@ -205,16 +207,16 @@ describe('全局统计带（行为级）', () => {
     expect(stats[stats.length - 1].creditsLoading).toBe(false)
   })
 
-  it('★★★ 真实聚合：总积分只算「有效且周期总额可知」的包（假分母必红）', async () => {
+  it('★★★ 真实聚合：总积分只算「有效」的包（失效包不算；估算口径照算）', async () => {
     const stats = await runGlobalStats(makeRpc())
     const last = stats[stats.length - 1]
-    // 500（A 有效且可知）+ 0（B 失效）+ 0（C 不可知）
+    // 500（A 有效且可知）+ 0（B 失效）+ 400（C 有效但 totalKnown:false ⇒ 照算）
     // ⚠️ 三包 total 是 500 / 900 / 400，任何「取错字段」「漏判条件」都会变数。
     expect(
       last.totalByUnit.credit,
-      '总积分必须是 500 —— 900 是 active:false 的失效包、400 是 totalKnown:false 的假分母，'
-      + '两者计入会让「总积分」与「剩余积分」同形（2026-11-05 报障）',
-    ).toBe(500)
+      '总积分必须是 900 = 500（A 有效且可知）+ 400（C 有效但估算口径）；'
+      + '900（B 的 active:false 失效包）不计入',
+    ).toBe(900)
   })
 
   it('★★ 真实聚合：剩余积分 = 各账号 balance.total 之和（读失败的账号不加 0）', async () => {
@@ -224,18 +226,29 @@ describe('全局统计带（行为级）', () => {
     expect(last.remainingByUnit.credit).toBe(600)
   })
 
-  it('★★★ 有 totalKnown:false 的包 ⇒ totalUnknown 必须置位（容错不能静默）', async () => {
+  it('★★★ 有 totalKnown:false 的包 ⇒ 仍给出总量，只标记估算成分（不得再整格变 —）', async () => {
     const stats = await runGlobalStats(makeRpc())
     const last = stats[stats.length - 1]
+    // ① 估算标记必须置位（供 tooltip 说明）
     expect(
-      last.totalUnknown,
-      'buddy-0 的包 totalKnown:false ⇒ 总积分不可知，必须置 totalUnknown 让渲染退化成 —',
+      last.totalEstimated,
+      'buddy-0 的包 totalKnown:false ⇒ 必须置 totalEstimated 让 tooltip 说明估算成分',
     ).toBe(true)
-    // 反向对照：把那个包改成可知 ⇒ 标记必须消失（否则这个字段就是恒真的死代码）
+    // ② 去重后的渠道数必须是 1（buddy 一个账号，不是按账号数计）
+    expect(
+      last.estimatedProviders,
+      '估算渠道数必须按 provider 去重（一个账号 1 个渠道，不是 1 个账号）',
+    ).toBe(1)
+    // ③ **关键**：总量仍有数字，且把估算包算了进去（500 + 400 = 900）
+    expect(
+      last.totalByUnit.credit,
+      '★★★ 估算口径的包必须照常计入 —— 否则又是「总积分变 —」的报障原状',
+    ).toBe(900)
+    // ④ 反向对照：把那个包改成可知 ⇒ 标记必须消失（否则这个字段就是恒真的死代码）
     const known = await runGlobalStats(makeRpc({
       buddy: [{ id: 'buddy-0', balance: { total: 300, packages: [{ total: 400, active: true }] } }],
     }))
-    expect(known[known.length - 1].totalUnknown).toBe(false)
+    expect(known[known.length - 1].totalEstimated).toBe(false)
     expect(known[known.length - 1].totalByUnit.credit).toBe(900) // 500 + 400
   })
 
@@ -262,8 +275,9 @@ describe('全局统计带（行为级）', () => {
     // ⚠️ 500 = codearts-1 的 200 + buddy-0 的 300（`balance:null` 那条**不加 0**，
     //    也不吃掉别的渠道的读数 —— 若把 null 当成 0 之外的任何值，这里都会变）。
     expect(last.remainingByUnit.credit, 'null 账号不得贡献 0 —— 只算真读到的那条').toBe(500)
-    // 900 只来自 codearts-1 的有效包；buddy 的包 totalKnown:false ⇒ 不计总分。
-    expect(last.totalByUnit.credit).toBe(900)
+    // ⚠️ 2026-12-22：buddy 的 totalKnown:false 包**照常计入**（不再整格退化）
+    // ⇒ 900（codearts-1）+ 400（buddy 的估算包）= 1300。
+    expect(last.totalByUnit.credit).toBe(1300)
   })
 
   it('★★ 账号数只数 account.list 回来的条目，不数 provider 个数', async () => {
@@ -320,8 +334,11 @@ describe('全局统计带（行为级）', () => {
     // ① 积分桶**不得**包含任何 token 数字（这是报障的实质）
     expect(
       last.totalByUnit.credit,
-      '★★★ 积分桶必须只有真实积分（2821）—— 混进 1 亿 token 就是报障原状',
-    ).toBe(2821)
+      // ⚠️ 2026-12-22：monkeycode 的 12.5 是 totalKnown:false 的估算包，现照常计入
+      // ⇒ 2821（codearts）+ 12.5（monkeycode 积分包，非 token）= 2833.5。
+      // **token（800 万）仍不得混入** —— 这才是本条要守的东西。
+      '★★★ 积分桶只能有积分（2821 + 12.5 估算包），不得混进 1 亿 token',
+    ).toBeCloseTo(2833.5, 2)
     // ② token 桶单独存放，且 = DevEco 1 亿 + monkeycode 800 万
     expect(
       last.totalByUnit.token,

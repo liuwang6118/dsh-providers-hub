@@ -13384,18 +13384,34 @@ export function JetHubPage({ rpcCall }) {
     const totalByUnit = { credit: 0, token: 0 };
     const remainingByUnit = { credit: 0, token: 0 };
     let partial = false;
-    // ⚠️⚠️ 有包的「周期总额」是不可知的（`totalKnown === false`）⇒ 总积分**不能**给出数字。
-    //
-    //    这种包上游只下发当前余额，`CreditPackage.total` 只是 `remaining` 的**冗余拷贝**
-    //    （`src/credits.ts:211` 逐字写明「面板**不得**把两者并列显示 —— 否则每次消耗后
-    //    都会出现 `100/100 → 98/98` 这种『分母跟着余额跑』的假读数」，用户 2026-11-05
-    //    报障）。统计带把「总积分」与「剩余积分」**并排**显示，正是那条红线禁止的形态：
-    //    只要有一个这样的包，两格数字就会恒等，读起来像「一分没花」。
-    //
-    //    产出点（`totalKnown: false`）：`src/baizhi-credits.ts:419/439/459`、
-    //    `src/monkeycode-credits.ts:533`。渲染时整格退化成 `—`（见 `renderGlobalStats`）。
-    let totalUnknown = false;
-    for (const list of balances) {
+    /**
+     * 是否有包的总量只有「当前余额」口径（`totalKnown === false`）。
+     *
+     * ⚠️ **2026-12-22 用户决定：不再因为这种包让「总积分」整格退化成 `—`。**
+     *
+     * 报障现场：接入 ModelScope（魔粒）后，页头「总积分」变成 `—`，什么数字都没有
+     * （剩余积分仍正常显示 `5,198.22 积分 · 85.58MToken`）。根因是魔粒的包被标
+     * `totalKnown: false`（`src/modelscope-credits.ts`），而旧逻辑规定「只要有一个
+     * 这样的包，整格就退化」⇒ 一个 350 魔粒的账号把 8 个账号的总量全部吃掉。
+     * 2026-12-28 千问办公（qwenwork / qwenworkintl）的所有积分包同样标
+     * `totalKnown: false`，复现了同一症状（总积分变成 `—`）。
+     *
+     * 这个权衡的**代价必须说清**：`totalKnown: false` 的包其 `total` 与 `remaining`
+     * 同值（上游只给当前余额、无周期总额）⇒ 把它计入后，若池里**只有**这类账号，
+     * 「总积分」与「剩余积分」会相等（2026-11-05 报障过的「分母跟着余额跑」形态）。
+     * 用户已知情并选择「宁可要数字」。
+     *
+     * ⇒ 计数：把这类包**照常计入**总量，同时置 `totalEstimated` 让 tooltip 如实说明
+     *    「含 N 个渠道的当前余额口径」。**不再**用它整体屏蔽总量。
+     */
+    let totalEstimated = false;
+    /** 逐 provider 去重：同一家的多个账号只提示一次，避免「含 5 个渠道」实为 5 个账号。 */
+    const estimatedSeen = new Set();
+    // ⚠️ `balances` 与 `creditTargets` **按下标对齐**（`Promise.all` 保序）：
+    //    需要 provider id 才能记「哪些渠道是估算口径」，故用下标遍历而不是 for-of。
+    for (let bi = 0; bi < balances.length; bi++) {
+      const list = balances[bi];
+      const providerId = creditTargets[bi]?.id ?? '';
       if (list === null) { partial = true; continue }
       for (const entry of list) {
         const balance = entry?.balance;
@@ -13412,14 +13428,20 @@ export function JetHubPage({ rpcCall }) {
         const accountByUnit = { credit: 0, token: 0 };
         for (const pkg of (balance.packages ?? [])) {
           if (pkg?.active === false) continue;
-          // ⚠️ `totalKnown === false` 的包**只影响「总积分」**，不影响「剩余积分」——
-          //    它的 `total` 只是 `remaining` 的冗余拷贝，加进总量会让分母跟着余额跑。
-          //    ⚠️ 但 `continue` 会把它的 remaining 也一并丢掉 ⇒ 剩余积分偏小。
-          //    故必须**分别处理**两条腿，不能在同一个 `continue` 里一起跳过。
           const unit = normalizeUnit(pkg?.unit);
           const pkgRemaining = Number(pkg?.remaining) || 0;
           accountByUnit[unit] += pkgRemaining;
-          if (pkg?.totalKnown === false) { totalUnknown = true; continue }
+          // ⚠️ `totalKnown === false` 的包（total 只是 remaining 的拷贝）**照常计入**总量
+          //    —— 2026-12-22 用户决定（见 `totalEstimated` 的注释）。
+          //    旧实现 `continue` 跳过它并置 `totalUnknown`，导致一个 350 魔粒的
+          //    ModelScope 账号把整格「总积分」变成 `—`。
+          //
+          //    ⚠️ 跳过它会**同时**丢掉它的 `total`（本来就不准）与提示信号，
+          //    故这里改为：计入 + 记下「有估算成分」，让渲染层在 tooltip 里如实说明。
+          if (pkg?.totalKnown === false) {
+            totalEstimated = true;
+            if (providerId !== '') estimatedSeen.add(providerId);
+          }
           totalByUnit[unit] += Number(pkg?.total) || 0;
         }
         // `balance.total` 按「该账号 remaining 占主导的桶」归属；全为 0 时按
@@ -13437,7 +13459,8 @@ export function JetHubPage({ rpcCall }) {
       remainingByUnit,
       creditsLoading: false,
       creditsPartial: partial,
-      totalUnknown,
+      totalEstimated,
+      estimatedProviders: estimatedSeen.size,
     });
   }, [rpcCall]);
 
@@ -13482,9 +13505,8 @@ export function JetHubPage({ rpcCall }) {
      * ⚠️ 数值格式化走 `formatUnits(value, unit)`（token 用 `xx.xxM`、积分保留两位
      *    小数），**不在渲染处另写一套** —— 页头与账号卡片必须显示同一个数字形态。
      */
-    const composeByUnit = (buckets, pending, totalUnknownBlocked) => {
+    const composeByUnit = (buckets, pending) => {
       if (pending) return { text: '—', suffix: '' };
-      if (totalUnknownBlocked === true) return { text: '—', suffix: '' };
       const credit = buckets?.credit ?? 0;
       const token = buckets?.token ?? 0;
       const hasToken = token > 0;
@@ -13497,10 +13519,16 @@ export function JetHubPage({ rpcCall }) {
       // 一个数。此时后缀留空（单位已经在文本里了，再补一个会重复）。
       return { text: fmt(credit) + ' 积分 · ' + tokenText + 'Token', suffix: '' };
     };
-    const totalCell = composeByUnit(globalStats.totalByUnit, creditsPending, globalStats.totalUnknown);
-    const remainingCell = composeByUnit(globalStats.remainingByUnit, creditsPending, false);
+    const totalCell = composeByUnit(globalStats.totalByUnit, creditsPending);
+    const remainingCell = composeByUnit(globalStats.remainingByUnit, creditsPending);
     const partialTitle = globalStats.creditsPartial === true
       ? '（部分渠道读取失败，实际数值可能更高）'
+      : '';
+    // ⚠️ 估算口径**不再屏蔽总量**，改为在 tooltip 里如实说明（2026-12-22 用户决定）。
+    //    这样「有数字」与「数字怎么来的」两件事都不丢。
+    const estimatedTitle = globalStats.totalEstimated === true
+      ? `（其中 ${globalStats.estimatedProviders ?? 0} 个渠道上游只给当前余额、没有周期总额，`
+        + '这部分按当前余额计入，实际总量可能更高）'
       : '';
     const cells = [
       {
@@ -13509,9 +13537,7 @@ export function JetHubPage({ rpcCall }) {
         value: totalCell.text,
         unit: totalCell.suffix,
         tone: 'info',
-        title: globalStats.totalUnknown === true
-          ? '部分账号的上游只下发当前余额、下发不了本周期总额，无法给出可靠的总量'
-          : '全部账号本计费周期的额度总量（各 provider 单位不同，仅供总量参考）',
+        title: '全部账号本计费周期的额度总量（各 provider 单位不同，仅供总量参考）' + estimatedTitle,
       },
       {
         key: 'remaining',
