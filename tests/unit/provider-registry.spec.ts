@@ -72,11 +72,14 @@ it('共 24 条（23 个真渠道 + aggregate；codely 2026-10-22 已翻 channel:
     //（`ia - ii === 1` / `ii - im === 1`），插在两者之间会把它们挤开 ⇒ 直接红。
     // 2026-12-12: deveco（DevEco Code，本 fork）接入 -> 36 -> 37（同批 channel 35 -> 36）。
     //    声明位置在 qurwork 之后、marvis 之前（不动上面那条「marvis 紧邻 magicrew」）。
-    expect(PROVIDER_REGISTRY).toHaveLength(39)
+    // 2026-12: teleagent（TeleAgent 天翼 AI，本 fork）接入 -> 39 -> 40（同批 channel 38 -> 39）。
+    //    声明位置在 qwenworkintl 之后、marvis 之前（不动「marvis 紧邻 magicrew」）。
+    expect(PROVIDER_REGISTRY).toHaveLength(40)
     // doubao（豆包）已翻 `channel: true` 接入聚合路由，故 channel 计数 33 -> 34。
     // QuWork（2026-12-08）接入后 34 -> 35。
     // DevEco Code（2026-12-12）接入后 35 -> 36。
-    expect(PROVIDER_REGISTRY.filter((d) => d.channel).length).toBe(38)
+    // TeleAgent（2026-12）接入后 38 -> 39。
+    expect(PROVIDER_REGISTRY.filter((d) => d.channel).length).toBe(39)
     expect(
       PROVIDER_REGISTRY.find((d) => d.id === 'codely')?.channel,
       'codely 已接线完成，必须是 channel: true（否则它的模型永不进聚合目录）',
@@ -400,14 +403,11 @@ describe('从 registry 派生的能力表与既有断言逐条相等', () => {
     ])
   })
 
-  it('rateLimit === false 恰好是 9 家（loomy 2026-12-17 修正后退出；magicrewintl 2026-11-01 加入；codely 2026-10-20 接线后退出；deveco 2026-12-24 接线后退出）', () => {
+  it('rateLimit === false 恰好是 10 家（magicrewintl 2026-11-01 加入；codely 2026-10-20 接线后退出；deveco 2026-12-24 接线后退出）', () => {
     const off = PROVIDER_REGISTRY.filter((d) => d.rateLimit === false)
       .map((d) => d.id).sort()
     // ⚠️ **理由各不相同**（见 registry 里各自的字段注释）：
-    // - ⚠️ 2026-12-17 修正：**loomy 已退出本表** —— 原理由「根本不返回限流错误」
-    //   早已不成立：Loomy 会返回 429/503、适配器会写 `modelRateLimits`、
-    //   选号层也会据此拦截。`rateLimit: false` 会让标记写进池却无按钮可清，
-    //   现恢复 `rateLimit: true`（`probeById.loomy` 已登记，按钮可用）。
+    // - loomy：根本不返回限流错误（静默降级扣永久积分）；
     // - gemini / officeace：限流是服务端配额窗口制，本地标记与重测都不改变配额；
     // - astudio（**本 fork**）：**不写 `modelRateLimits` 且不在 `probeById` 里**
     //   （`astudio-adapter.ts` 同款）⇒ 两个按钮恒为惰性（零请求、零清除）。
@@ -448,8 +448,7 @@ describe('从 registry 派生的能力表与既有断言逐条相等', () => {
   //    「重测 / 重置」入口；已接上 `probeById.deveco` 与
   //    `WRITES_RATE_LIMIT_PROVIDERS`（三处同改）。
   //    ⚠️ `UserSessionLimitExceeded`（新会话闸）仍然不写、不换号（同码不同动作）。
-  //    ⚠️ loomy 同样不在本表：本 fork 2026-12-17 起已恢复 `rateLimit: true`（见上文）。
-  expect(off).toEqual(['astudio', 'autoclaw', 'autoclawintl', 'doubao', 'gemini', 'magicrew', 'magicrewintl', 'modelscope', 'officeace'])
+  expect(off).toEqual(['astudio', 'autoclaw', 'autoclawintl', 'doubao', 'gemini', 'loomy', 'magicrew', 'magicrewintl', 'modelscope', 'officeace', 'teleagent'])
   })
 
   it('accountTest === true 恰好是 gemini', () => {

@@ -54,13 +54,19 @@ import type {
   LlmResolvedModelInfo,
   StreamChunk,
 } from '@deepseek-ai/dsh-llm'
-import type { AccountPool } from './account-pool.js'
+import { isPolicyBlockedAccount, type AccountPool } from './account-pool.js'
 import { registerAdapterIdempotent } from './llm-register-compat.js'
 import { translateReasoningEffort } from './reasoning-ladder.js'
 // ⚠️ 选型口径的**唯一权威**是 `aggregate-core.ts`（哨兵语义 / 排序 / 倍率解析）；
 // 本文件与 `aggregate-adapter.ts` 都只是它的调用方 —— 抽出原因（本仓库对「同一
 // 语义两套实现」的红线）与全部真实缺陷记录见该文件模块头。**不要**在本文件另写一份。
-import { NEVER, UNUSABLE, pickSoonestProvider, priceFactorFromName } from './aggregate-core.js'
+import {
+  NEVER,
+  UNUSABLE,
+  estimateAggregateInputTokens,
+  pickSoonestProvider,
+  priceFactorFromName,
+} from './aggregate-core.js'
 export { pickSoonestProvider, priceFactorFromName } from './aggregate-core.js'
 // 「目标收下请求却零输出」的判据与目标级冷却（issue IKJW31 的 B 方案）。
 // ⚠️ 判据的**唯一权威**在那个模块（纯函数、零 IO）；本文件只负责接线。
@@ -87,6 +93,111 @@ export const AUTO_MODEL = 'auto'
 
 /** 一次跨 provider 选型的缓存时长（毫秒）。 */
 export const AUTO_CHOICE_TTL_MS = 60_000
+
+export const AUTO_FALLBACK_CONTEXT_WINDOW = 200_000
+
+export const AUTO_CONTEXT_OVERFLOW_TTL_MS = 10 * 60_000
+
+const AUTO_RESOLVE_CONCURRENCY = 8
+
+interface PoolAccountLike {
+  readonly id?: string
+  readonly enabled?: boolean
+  readonly policyBlockedAtMs?: number
+  readonly modelRateLimits?: Record<string, { until?: number; blockedUntil?: number } | number>
+}
+
+function isAccountEntryAvailableFor(
+  entry: PoolAccountLike,
+  model: string,
+  now: number,
+): boolean {
+  if (entry.enabled === false) return false
+  if (isPolicyBlockedAccount(entry)) return false
+  const raw = entry.modelRateLimits?.[model]
+  if (raw !== undefined) {
+    const until = typeof raw === 'number' ? raw : (raw?.until ?? raw?.blockedUntil ?? 0)
+    if (typeof until === 'number' && until > now) return false
+  }
+  return true
+}
+
+function isPositiveWindow(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0
+}
+
+function raceWithSignal<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (signal === undefined) return promise
+  signal.throwIfAborted()
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = (): void => {
+      if (signal.reason instanceof Error) {
+        reject(signal.reason)
+      } else {
+        const error = new Error('The operation was aborted')
+        error.name = 'AbortError'
+        reject(error)
+      }
+    }
+    signal.addEventListener('abort', onAbort, { once: true })
+    promise.then(
+      (value) => {
+        signal.removeEventListener('abort', onAbort)
+        resolve(value)
+      },
+      (error) => {
+        signal.removeEventListener('abort', onAbort)
+        reject(error)
+      },
+    )
+  })
+}
+
+function isAutoAbortError(error: unknown, signal?: AbortSignal): boolean {
+  if (signal?.aborted === true) return true
+  if (error === null || typeof error !== 'object') return false
+  const candidate = error as { name?: unknown; code?: unknown; message?: unknown }
+  if (candidate.name === 'AbortError' || candidate.code === 'ABORTED') return true
+  const message = typeof candidate.message === 'string' ? candidate.message : ''
+  return /aborted request|HTTP_?499/i.test(message)
+}
+
+function isMeaningfulVisibleChunk(chunk: StreamChunk): boolean {
+  if (chunk.type === 'block-start' || chunk.type === 'usage' || chunk.type === 'finish') return false
+  if (chunk.type === 'text-delta' || chunk.type === 'reasoning-delta') {
+    return typeof chunk.text === 'string' && chunk.text.length > 0
+  }
+  if (chunk.type === 'tool-call-delta') return true
+  if (chunk.type === 'block-end') {
+    const block = chunk.block as { type?: unknown; text?: unknown } | undefined
+    if (block === undefined || block === null) return false
+    if (block.type === 'text' || block.type === 'reasoning') {
+      return typeof block.text === 'string' && block.text.length > 0
+    }
+    return true
+  }
+  return true
+}
+
+async function mapWithConcurrency<T, R>(
+  items: readonly T[],
+  limit: number,
+  fn: (item: T) => Promise<R>,
+): Promise<R[]> {
+  if (items.length === 0) return []
+  const results = new Array<R>(items.length)
+  let cursor = 0
+  const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (true) {
+      const index = cursor
+      cursor += 1
+      if (index >= items.length) return
+      results[index] = await fn(items[index]!)
+    }
+  })
+  await Promise.all(workers)
+  return results
+}
 
 /**
  * v1 接入的 provider（顺序即「并列最早失效时」的兜底优先级）。
@@ -137,6 +248,15 @@ interface DispatchTarget extends AutoChoice {
    * （都来自 `expiryOf`）。
    */
   expiryAt?: number
+  contextWindow?: number
+  imageCapable?: boolean
+}
+
+interface CatalogCandidateModel {
+  readonly id: string
+  readonly price: number
+  readonly imageCapable: boolean
+  readonly contextWindow?: number
 }
 
 /** auto 适配器对外只挂一个模型；真实能力在选型后从目标 provider 借用。 */
@@ -199,9 +319,67 @@ export class AutoAdapter extends LlmAdapter {
    * **目标**（provider + model）上 —— 越墙换账号无用（账号无关），换目标才有用。
    */
   private zeroOutputCooldowns: ZeroOutputCooldownMap = new Map()
+  private readonly contextOverflowByCandidate = new Map<string, { tokens: number; at: number }>()
+  private readonly lastEnabledAccountsByProvider = new Map<string, string>()
+  private cacheEpoch = 0
+  private readonly eventDisposers: Array<() => void> = []
+  private rankedTargetsCache: {
+    at: number
+    epoch: number
+    mainKey: string
+    signature: string
+    targets: readonly DispatchTarget[]
+  } | undefined
+  private rankedTargetsInFlight: {
+    epoch: number
+    mainKey: string
+    signature: string
+    promise: Promise<readonly DispatchTarget[]>
+  } | undefined
+  private readonly modelCapabilityCache = new Map<string, {
+    at: number
+    efforts: readonly string[]
+    contextWindow?: number
+    imageCapable: boolean
+  }>()
+  private readonly modelCapabilityInFlight = new Map<string, Promise<{
+    efforts: readonly string[]
+    contextWindow?: number
+    imageCapable: boolean
+  }>>()
 
   constructor(private readonly ctx: Context, private readonly options: AutoAdapterOptions) {
     super()
+    const emitter = ctx as unknown as { on?: (event: string, listener: () => void) => unknown }
+    if (typeof emitter.on === 'function') {
+      const invalidate = (): void => {
+        this.invalidateAllCaches()
+      }
+      const stopAdapters = emitter.on('llm/adapters-updated', invalidate)
+      if (typeof stopAdapters === 'function') this.eventDisposers.push(stopAdapters as () => void)
+      const stopModels = emitter.on('llm/models-updated', invalidate)
+      if (typeof stopModels === 'function') this.eventDisposers.push(stopModels as () => void)
+    }
+  }
+
+  dispose(): void {
+    while (this.eventDisposers.length > 0) {
+      const stop = this.eventDisposers.pop()
+      try { stop?.() } catch {}
+    }
+  }
+
+  private invalidateAllCaches(): void {
+    this.cacheEpoch += 1
+    this.cached = undefined
+    this.cachedInfo = undefined
+    this.rankedTargetsCache = undefined
+    this.rankedTargetsInFlight = undefined
+    this.modelCapabilityCache.clear()
+    this.modelCapabilityInFlight.clear()
+    if (this.options.expiryProbe === undefined) {
+      this.expiryProbeInstance = undefined
+    }
   }
 
   providerInfo(provider: string): LlmProviderInfo {
@@ -404,33 +582,9 @@ export class AutoAdapter extends LlmAdapter {
    * `TS2554: Expected 0 arguments, but got 3`。
    */
   async resolveModel(): Promise<LlmResolvedModelInfo> {
-    // ⚠️⚠️ **目录加载路径不得 await 全池选型**（2026-10-18 用户报障「模型选择列表
-    // 加载了 1 分多钟」，实测证据）：
-    //
-    // ```
-    // [buildModelCatalog] provider=jet-hub-auto 全部完成：listModels=1ms，总耗时=70770ms，模型数=1
-    // ```
-    //
-    // `listModels` 只花 1ms —— **70 秒全在 `resolveModelInfo`**，因为原实现
-    // `await this.ensureChoice()` → `selectProvider()` → 遍历全池调 `expiryOf`
-    // → **每渠道一次余额查询**。而目录加载时选型缓存**必空** ⇒ 每一轮都全池重算。
-    //
-    // ⇒ 只有**缓存命中**才同步用（常见情况，零成本）；未命中立刻返回既有的
-    // 「保守通用元数据」，选型**不在本方法里触发**。
-    //
-    // ⚠️ **发消息路径不受影响**：`prepareCall` 仍 `await this.ensureChoice(signal)`
-    //    （见该方法），所以**实际路由行为完全不变**，只是选择器首次不显示档位与
-    //    倒计时（那正是原实现用 70 秒换来的两个小号信息）。
+    this.syncEnabledAccountsState()
     const resolved = this.cachedChoiceFresh()
     if (resolved?.info !== undefined) {
-      // ⚠️ 身份必须改写回 auto（真实缺陷修复）：DSH 的 normalizeModelInfo 拒绝
-      // provider/id 与请求路由不符的元数据 —— 直接返回目标的 info 会让目录加载报
-      // INVALID_MODEL_INFO。能力（context / 档位）保留目标那份。
-      // ⚠️ inputModalities 必须恒为 text+image（真实缺陷修复 #2，用户报障
-      // 「怎么又不支持图片了」）：宿主**附加图片前**按这里判，而借用的目标 info
-      // 可能缺失该字段（如 loomy 的 resolveModel 不声明）—— 缺失会被宿主当
-      // 「不支持」，于是带图消息在选择器阶段就被拦。auto 是整池，池里有能看图的
-      // provider，声明如实；「这次选中的目标收不收得了图」由 stream 闭包改道保证。
       return {
         ...resolved.info,
         provider: AUTO_PROVIDER,
@@ -444,336 +598,640 @@ export class AutoAdapter extends LlmAdapter {
       name: AUTO_MODEL_INFO.name,
       ...(AUTO_MODEL_INFO.description === undefined ? {} : { description: AUTO_MODEL_INFO.description }),
       inputModalities: ['text', 'image'],
-      // ⚠️ 保守通用窗口：**故意**不借用目标真实窗口（冷缓存时拿不到，探测要 70 秒）。
-      // 这个字面量是单测的判别指纹之一（降级路径独有的值）—— **改它必须同改
-      // `tests/unit/auto-adapter.spec.ts` 里钉住它的断言**，否则那几条会静默变恒绿
-      // 或恒红（`REAL_INFO_CONTEXT_WINDOW` 的注释里也记着同一条）。
-      context: { contextWindow: 200_000 },
+      context: { contextWindow: AUTO_FALLBACK_CONTEXT_WINDOW },
     }
   }
 
-  /**
-   * 绑定「一次选型」到本次分发。
-   *
-   * 返回的 `stream` 闭包把请求改写为目标 provider/model 后交给 `ctx.llm.stream` ——
-   * 走公开路径，目标适配器照常做它自己的选号 / 限流换号 / 续期。
-   *
-   * ## 图片感知选型（真实缺陷修复：为什么不能只用 ensureChoice 的缓存）
-   *
-   * 对外 auto 声明支持图片（整池里有能看图的 provider，声明纯文本会让宿主在
-   * **进入请求前**就拒绝带图消息 ——「当前模型不支持图片」正是这样来的）。
-   * 但**临期胜者不一定能看图**（如 codearts 的模型全是纯文本）。故这里在分发时
-   * 检查本次消息是否真的带图：带图而胜者不支持 → 改发「支持图片的 provider 里
-   * 临期最早」的那个。无图请求完全不受影响，仍走 60 秒缓存。
-   *
-   * ⚠️ 覆盖目标用 `llm.stream`（公开路径）而非「再挑一个模型直接发给它的适配器」：
-   * 只有走公开路径，目标适配器的选号 / 续期 / 限流换号才全部照常生效。
-   */
   async prepareCall(
     _provider: string,
     _model: string,
     signal?: AbortSignal,
   ): Promise<{ model: LlmResolvedModelInfo; stream: (options: GenerateOptions) => AsyncIterable<StreamChunk> }> {
-    const resolved = await this.ensureChoice(signal)
-    if (resolved === undefined) {
-      throw new LlmError(
-        'jet-hub-auto: 没有任何已登录且可用的 provider 账号。请先在 Jet Hub 面板登录至少一个（codearts / loomy / zcode / CodeBuddy / WorkBuddy）。',
-        'MISSING_CREDENTIAL',
-      )
-    }
-    let { choice, info } = resolved
-
-    // 请求需要图片吗？（与宿主 capability 判据同一函数：含 tool-result 递归。）
-    // prepareCall 拿不到完整消息（它只有 provider/model），带图判定发生在 stream
-    // 闭包里 —— 那里才拿得到 options.messages。见下方闭包内的二次检查。
-    const imageCapable = info?.inputModalities?.includes('image') === true
-    if (!imageCapable) {
-      // 目录元数据缺失或声明纯文本：先按无缓存决策继续，真正带图时由 stream
-      // 闭包里的 imageFallback 兜底改道。
-      this.ctx.logger?.warn?.(
-        `[jet-hub-auto] 临期胜者 ${choice.provider}（${choice.model}）可能不支持图片；`
-        + '带图请求将自动改道到支持图片的 provider',
-      )
-    }
-
-    // ⚠️ 预解析**两个**转发目标（prepareCall 是异步的，闭包必须保持同步签名 ——
-    // `PreparedAdapterCall.stream` 的契约是「同步返回 AsyncIterable」）：
-    // ① 临期胜者（正常路径）；② 胜者不能收图时的「支持图片且临期最早」目标。
-    // 两者的思考档位也在这里一并解析（见 {@link DispatchTarget.efforts}）。
-    const mainTarget = await this.dispatchTargetOf(choice, signal)
-    let imageTarget: DispatchTarget | null = null
-    if (!imageCapable) {
-      const entries: Array<readonly [string, number]> = []
-      for (const provider of AUTO_PROVIDERS) {
-        if (provider === choice.provider) continue
-        if (!(await this.providerSupportsImages(provider))) continue
-        let expiry = await this.expiryOf(provider, signal)
-        // 目录空/模型全关 ⇒ 该 provider 不可调用，不能当改道目标（PR !69 审计实测）。
-        const model = await this.firstModelOf(provider)
-        if (model === undefined) {
-          expiry = UNUSABLE
-        } else if (!await this.hasUsableAccountFor(provider, model, signal)) {
-          // ⚠️⚠️ **改道路径同样要按将要派发的模型复核可用性**（真实缺陷，2026-10-07
-          //    独立审计实测证伪 —— 同型缺陷的**第三处实例**）。
-          //
-          // 主选型路径（`selectProvider`）已补该复核，但**改道路径原先漏了**：
-          // 一个「支持图片但额度已尽」的渠道仍会被选成 imageTarget ⇒ 带图请求
-          // 发出去必然失败。可达性真实：buddy 既声明 `['text','image']`
-          //（`buddy-adapter.ts`）**又**会写 `modelRateLimits`（见其 `updateModelRateLimit` 调用）。
-          //
-          // ⚠️ 同一缺陷在本文件已修过主路径、在 `aggregate-adapter.ts` 修过建池路径
-          //    —— 这是第三处。**修同型缺陷时必须把同一文件里的所有实例一起找出来**，
-          //    否则就会留下这种「修了一处、漏了另一处」。
-          expiry = UNUSABLE
-        }
-        entries.push([provider, expiry])
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const epoch = this.cacheEpoch
+      this.syncEnabledAccountsState()
+      const resolved = await this.ensureChoice(signal)
+      if (resolved === undefined) {
+        if (this.cacheEpoch !== epoch && attempt === 0) continue
+        throw new LlmError(
+          'jet-hub-auto: 没有任何已登录且可用的 provider 账号。请先在 Jet Hub 面板登录至少一个（codearts / loomy / zcode / CodeBuddy / WorkBuddy）。',
+          'MISSING_CREDENTIAL',
+        )
       }
-      const picked = pickSoonestProvider(entries)
-      if (picked !== undefined) {
-        const model = await this.firstModelOf(picked)
-        if (model !== undefined) {
-          imageTarget = await this.dispatchTargetOf({ provider: picked, model }, signal)
-        }
+      const { choice, info } = resolved
+      const mainTarget = await this.dispatchTargetOf(choice, signal)
+      const rankedTargets = await this.buildRankedTargets(mainTarget, signal)
+      if (this.cacheEpoch !== epoch && attempt === 0) continue
+      const mainImageCapable = mainTarget.imageCapable === true || info?.inputModalities?.includes('image') === true
+      if (!mainImageCapable) {
+        this.ctx.logger?.warn?.(
+          `[jet-hub-auto] 临期胜者 ${choice.provider}（${choice.model}）可能不支持图片；`
+          + '带图请求将自动改道到支持图片的 provider',
+        )
       }
-    }
 
-    return {
-      // 身份必须是 auto（DSH 校验），能力取自目标。
-      // ⚠️ `name` 带上**实际选中的 provider**：这是「选型降级」唯一的用户可见
-      // 提醒 —— 临期额度被关闭/用尽后 auto 会换到谁，直接显示在模型选择器里，
-      // 不必去翻日志（静默降级正是本仓库反复修过的那类缺陷）。
-      // ⚠️ inputModalities 恒为 text+image（整池诚实声明）：宿主据此放行带图消息，
-      // 真正「这次能不能收图」由 stream 闭包里的改道保证，而不是在这里掐死。
-      model: {
-        ...(info === undefined ? await this.resolveModel() : info),
-        provider: AUTO_PROVIDER,
-        id: AUTO_MODEL,
-        name: `Auto（临期优先）· ${choice.provider}`,
-        description: `自动选择积分最快作废的 provider；本次选中 ${choice.provider}（模型 ${choice.model}）。`,
-        inputModalities: ['text', 'image'],
-      },
-      stream: (options: GenerateOptions) => {
-        // 带图判定在闭包里做：只有这里拿得到 options.messages（与宿主
-        // capability 判据同一函数 contentHasImage，含 tool-result 递归）。
-        const hasImage = options.messages.some((message) => contentHasImage(message.content))
-        if (hasImage && !imageCapable) {
-          if (imageTarget === null) {
-            // 全池都不支持图片：如实报错而不是把图降级成文字占位 —— 后者会让
-            // 模型「看到一张图被抹掉」却不知道用户发了什么，属静默丢数据。
+      const baseModelInfo = info === undefined ? await this.resolveModel() : info
+
+      return {
+        model: {
+          ...baseModelInfo,
+          provider: AUTO_PROVIDER,
+          id: AUTO_MODEL,
+          name: `Auto（临期优先）· ${choice.provider}`,
+          description: `自动选择积分最快作废的 provider；本次选中 ${choice.provider}（模型 ${choice.model}）。`,
+          inputModalities: ['text', 'image'],
+        },
+        stream: (options: GenerateOptions) => {
+          const estimatedTokens = estimateAggregateInputTokens(options)
+          const hasImage = options.messages.some((message) => contentHasImage(message.content))
+          const streamNow = this.now()
+          const liveTargets = rankedTargets.filter((target) => (
+            this.providerModelAvailableSync(target.provider, target.model, streamNow)
+            && !this.options.accountPool.disabledModelsFor(target.provider).has(target.model)
+          ))
+          let candidates: readonly DispatchTarget[] = liveTargets
+          let viaImageFallback = false
+          if (hasImage) {
+            const imageCandidates = liveTargets.filter((target) => target.imageCapable === true)
+            if (imageCandidates.length === 0) {
+              throw new LlmError(
+                'jet-hub-auto: 本次请求带图片，但池内所有已登录 provider 都不支持图片输入。'
+                + '请换一个支持图片的模型，或去掉图片后重试。',
+                'INVALID_REQUEST',
+              )
+            }
+            candidates = imageCandidates
+            viaImageFallback = !mainImageCapable
+          }
+          const activeTargets = this.filterByContextWindow(candidates, estimatedTokens)
+          const [firstTarget, ...restTargets] = activeTargets
+          if (firstTarget === undefined) {
             throw new LlmError(
-              'jet-hub-auto: 本次请求带图片，但池内所有已登录 provider 都不支持图片输入。'
-              + '请换一个支持图片的模型，或去掉图片后重试。',
-              'INVALID_REQUEST',
+              'jet-hub-auto: 没有任何可用的候选模型，请检查账号登录状态与模型启用配置。',
+              'MISSING_CREDENTIAL',
             )
           }
-          // 带图而胜者不能收图 → 改道（这是**本次请求**的能力需求，不走选型缓存）。
-          this.ctx.logger?.warn?.(
-            `[jet-hub-auto] 带图请求：临期胜者 ${choice.provider}（${choice.model}）不支持图片，已改道到 ${imageTarget.provider}（${imageTarget.model}）`,
-          )
-          return this.dispatch(imageTarget, options, true)
-        }
-        return this.dispatch(mainTarget, options)
-      },
+          if (viaImageFallback) {
+            this.ctx.logger?.warn?.(
+              `[jet-hub-auto] 带图请求：临期胜者 ${choice.provider}（${choice.model}）不支持图片，已改道到 ${firstTarget.provider}（${firstTarget.model}）`,
+            )
+          }
+          return this.dispatch(firstTarget, options, viaImageFallback, estimatedTokens, hasImage, restTargets)
+        },
+      }
+    }
+    throw new LlmError(
+      'jet-hub-auto: 没有任何已登录且可用的 provider 账号。请先在 Jet Hub 面板登录至少一个（codearts / loomy / zcode / CodeBuddy / WorkBuddy）。',
+      'MISSING_CREDENTIAL',
+    )
+  }
+
+  private providerModelAvailableSync(provider: string, model: string, now: number): boolean {
+    const pool = this.options.accountPool as unknown as {
+      listAccountsByProvider?: (provider: string) => ReadonlyArray<PoolAccountLike>
+    }
+    if (typeof pool.listAccountsByProvider !== 'function') return true
+    const accounts = pool.listAccountsByProvider(provider)
+    return accounts.some((entry) => isAccountEntryAvailableFor(entry, model, now))
+  }
+
+  private syncEnabledAccountsState(): void {
+    const pool = this.options.accountPool as unknown as {
+      listAccountsByProvider?: (provider: string) => ReadonlyArray<{ id?: string; enabled?: boolean }>
+    }
+    if (typeof pool.listAccountsByProvider !== 'function') return
+    let changed = false
+    for (const provider of AUTO_PROVIDERS) {
+      const enabledKey = pool.listAccountsByProvider(provider)
+        .map((entry, idx) => (entry.enabled === false ? '' : (entry.id ?? String(idx))))
+        .filter((item) => item.length > 0)
+        .join(',')
+      const prev = this.lastEnabledAccountsByProvider.get(provider)
+      if (prev !== undefined && prev !== enabledKey) {
+        changed = true
+      }
+      this.lastEnabledAccountsByProvider.set(provider, enabledKey)
+    }
+    if (changed && this.options.expiryProbe === undefined) {
+      this.expiryProbeInstance = undefined
     }
   }
 
-  /**
-   * 解析一个转发目标：**连同该模型声明的思考档位**。
-   *
-   * 档位必须在这里取（而非分发时）—— `stream` 闭包是同步的，而取档位要
-   * `await resolveModelInfo`。解析失败按「无档位」处理（转发时不下发该字段），
-   * 不影响其余能力。
-   */
+  private async resolveModelCapability(
+    provider: string,
+    model: string,
+    catalogModel: CatalogCandidateModel | undefined,
+    signal?: AbortSignal,
+  ): Promise<{ efforts: readonly string[]; contextWindow?: number; imageCapable: boolean }> {
+    signal?.throwIfAborted()
+    const now = this.now()
+    const ttl = this.options.ttlMs ?? AUTO_CHOICE_TTL_MS
+    const epoch = this.cacheEpoch
+    const key = zeroOutputKey(provider, model)
+    if (ttl > 0) {
+      const cached = this.modelCapabilityCache.get(key)
+      if (cached !== undefined && now - cached.at < ttl) {
+        return {
+          efforts: cached.efforts,
+          ...(cached.contextWindow === undefined ? {} : { contextWindow: cached.contextWindow }),
+          imageCapable: cached.imageCapable,
+        }
+      }
+    }
+    const existing = this.modelCapabilityInFlight.get(key)
+    if (existing !== undefined) return await raceWithSignal(existing, signal)
+    const holder: { task?: Promise<{
+      efforts: readonly string[]
+      contextWindow?: number
+      imageCapable: boolean
+    }> } = {}
+    const task = (async () => {
+      try {
+        try {
+          const info = await this.ctx.llm.resolveModelInfo(provider, model)
+          const efforts = (info.reasoning?.efforts ?? [])
+            .map((effort) => String(effort.id))
+            .filter((id) => id.length > 0)
+          const contextWindow = isPositiveWindow(info.context?.contextWindow)
+            ? info.context.contextWindow
+            : catalogModel?.contextWindow
+          const imageCapable = info.inputModalities !== undefined
+            ? info.inputModalities.includes('image')
+            : catalogModel?.imageCapable === true
+          const result = {
+            efforts,
+            ...(contextWindow === undefined ? {} : { contextWindow }),
+            imageCapable,
+          }
+          if (ttl > 0 && this.cacheEpoch === epoch) {
+            this.modelCapabilityCache.set(key, { at: this.now(), ...result })
+          }
+          return result
+        } catch (error) {
+          if (isAutoAbortError(error)) throw error
+          return {
+            efforts: [] as readonly string[],
+            ...(catalogModel?.contextWindow === undefined ? {} : { contextWindow: catalogModel.contextWindow }),
+            imageCapable: catalogModel?.imageCapable === true,
+          }
+        }
+      } finally {
+        if (this.modelCapabilityInFlight.get(key) === holder.task) this.modelCapabilityInFlight.delete(key)
+      }
+    })()
+    holder.task = task
+    this.modelCapabilityInFlight.set(key, task)
+    return await raceWithSignal(task, signal)
+  }
+
+  private async buildRankedTargets(
+    mainTarget: DispatchTarget,
+    signal?: AbortSignal,
+  ): Promise<readonly DispatchTarget[]> {
+    signal?.throwIfAborted()
+    const now = this.now()
+    const epoch = this.cacheEpoch
+    const mainKey = zeroOutputKey(mainTarget.provider, mainTarget.model)
+    const signature = this.poolWindowSignature(now)
+    const ttl = this.options.ttlMs ?? AUTO_CHOICE_TTL_MS
+    if (ttl > 0
+      && this.rankedTargetsCache !== undefined
+      && this.rankedTargetsCache.epoch === epoch
+      && this.rankedTargetsCache.mainKey === mainKey
+      && this.rankedTargetsCache.signature === signature
+      && now - this.rankedTargetsCache.at < ttl) {
+      return this.rankedTargetsCache.targets
+    }
+    const existing = this.rankedTargetsInFlight
+    if (existing !== undefined
+      && existing.epoch === epoch
+      && existing.mainKey === mainKey
+      && existing.signature === signature) {
+      return await raceWithSignal(existing.promise, signal)
+    }
+    const promise = this.computeRankedTargets(mainTarget, epoch, mainKey)
+    const holder = { epoch, mainKey, signature, promise }
+    this.rankedTargetsInFlight = holder
+    const clear = (): void => {
+      if (this.rankedTargetsInFlight === holder) this.rankedTargetsInFlight = undefined
+    }
+    void promise.then(clear, clear)
+    return await raceWithSignal(promise, signal)
+  }
+
+  private async computeRankedTargets(
+    mainTarget: DispatchTarget,
+    epoch: number,
+    mainKey: string,
+  ): Promise<readonly DispatchTarget[]> {
+    const now = this.now()
+    const providerExpiries: Array<{ provider: string; expiry: number; order: number }> = []
+    for (let index = 0; index < AUTO_PROVIDERS.length; index += 1) {
+      const provider = AUTO_PROVIDERS[index]!
+      let expiry: number
+      if (provider === mainTarget.provider && mainTarget.expiryAt !== undefined) {
+        expiry = mainTarget.expiryAt
+      } else {
+        try {
+          expiry = await this.expiryOf(provider)
+        } catch (error) {
+          if (isAutoAbortError(error)) throw error
+          expiry = UNUSABLE
+        }
+      }
+      if (expiry === UNUSABLE && provider !== mainTarget.provider) continue
+      providerExpiries.push({ provider, expiry: expiry === UNUSABLE ? NEVER : expiry, order: index })
+    }
+    providerExpiries.sort((a, b) => (a.expiry !== b.expiry ? a.expiry - b.expiry : a.order - b.order))
+
+    const catalogPerProvider = await mapWithConcurrency(
+      providerExpiries,
+      AUTO_RESOLVE_CONCURRENCY,
+      async ({ provider, expiry }) => ({
+        provider,
+        usableExpiry: Number.isFinite(expiry) && expiry !== UNUSABLE ? expiry : undefined,
+        models: await this.candidateModelsOf(provider),
+      }),
+    )
+
+    const seenKeys = new Set<string>([mainKey])
+    const candidateTasks: Array<{
+      provider: string
+      usableExpiry: number | undefined
+      candidate: CatalogCandidateModel
+    }> = []
+    for (const entry of catalogPerProvider) {
+      for (const candidate of entry.models) {
+        const key = zeroOutputKey(entry.provider, candidate.id)
+        if (seenKeys.has(key)) continue
+        if (isTargetCoolingDown(this.zeroOutputCooldowns, entry.provider, candidate.id, now)) continue
+        seenKeys.add(key)
+        candidateTasks.push({
+          provider: entry.provider,
+          usableExpiry: entry.usableExpiry,
+          candidate,
+        })
+      }
+    }
+
+    const resolvedCandidates = await mapWithConcurrency(
+      candidateTasks,
+      AUTO_RESOLVE_CONCURRENCY,
+      async ({ provider, usableExpiry, candidate }) => {
+        if (!await this.hasUsableAccountFor(provider, candidate.id)) return undefined
+        return await this.resolveDispatchTarget(
+          { provider, model: candidate.id },
+          usableExpiry,
+          candidate,
+        )
+      },
+    )
+
+    const out: DispatchTarget[] = [mainTarget]
+    for (const target of resolvedCandidates) {
+      if (target !== undefined) out.push(target)
+    }
+
+    if (this.cacheEpoch === epoch) {
+      const doneAt = this.now()
+      const ttl = this.options.ttlMs ?? AUTO_CHOICE_TTL_MS
+      if (ttl > 0) {
+        this.rankedTargetsCache = {
+          at: doneAt,
+          epoch,
+          mainKey,
+          signature: this.poolWindowSignature(doneAt),
+          targets: out,
+        }
+      }
+    }
+
+    return out
+  }
+
+  private async resolveDispatchTarget(
+    choice: AutoChoice,
+    usableExpiry: number | undefined,
+    catalogModel: CatalogCandidateModel | undefined,
+    signal?: AbortSignal,
+  ): Promise<DispatchTarget> {
+    const withExpiry = usableExpiry === undefined ? {} : { expiryAt: usableExpiry }
+    const cap = await this.resolveModelCapability(choice.provider, choice.model, catalogModel, signal)
+    return {
+      ...choice,
+      efforts: cap.efforts,
+      ...withExpiry,
+      ...(cap.contextWindow === undefined ? {} : { contextWindow: cap.contextWindow }),
+      imageCapable: cap.imageCapable,
+    }
+  }
+
   private async dispatchTargetOf(choice: AutoChoice, signal?: AbortSignal): Promise<DispatchTarget> {
-    /**
-     * ⚠️ **必须为每个目标单独取临期时刻**（真实缺陷，PR !84 复审实测）：
-     * 带图改道时实际发往的渠道与主胜者不同，两者临期互不相干 —— 借用主胜者的值
-     * 会让徽标「渠道显示 A、倒计时显示 B」。
-     *
-     * ⚠️ 这条查询**不是新增量级的开销**：`prepareCall` 选 `imageTarget` 的那个循环
-     * 已经为每个候选渠道算过一次 `expiryOf`（正是用它挑「支持图片且临期最早」），
-     * 而 `expiryOf` 走注入的共享探针、带 TTL 缓存（生产装配注入的是与 aggregate
-     * **同一个** `sharedExpiryProbe`，`EXPIRY_CACHE_TTL_MS` 60 秒，与选型缓存的
-     * 默认 TTL 同量级）⇒ 两条路径上通常都命中缓存。
-     * ⚠️ **不保证**必然命中：探针缓存（60 秒）与选型缓存是两套独立 TTL，若恰在
-     * 边界上（`prepareCall` 与 `dispatch` 之间隔着模型解析等 `await`），新目标会
-     * **真打一次该渠道的余额接口**。量级 = 每请求 ≤1 次额外余额查询，且只查选中的
-     * 那一个（不随候选数放大）。
-     * ⚠️ 副作用：这条查询发生在 **`prepareCall` 期间**（harness 的请求路径上同步
-     * `await`），若某渠道余额接口慢，首字节延迟会变大。权衡后仍选择在此取：倒计时
-     * 是小号信息，而「张冠李戴」是用户能直接看到的错误（见上）。
-     *
-     * ## ⚠️ 两条失败语义（都是本仓库踩过的坑）
-     *
-     * 1. **中止必须原样逃逸**（与 `hasUsableAccountFor` 逐格同构 —— 本仓库红线：
-     *    「abort 必须立刻以 AbortError 结束，绝不能被降级」）。`expiryOf` →
-     *    `createExpiryProbe` 刻意在中止时 `throwIfAborted()`，裸 `catch {}` 会把它
-     *    吞成「倒计时缺席」。
-     * 2. **不得放进 `UNUSABLE` 哨兵**：`expiryOf` 正常返回 `UNUSABLE(-1)`（该渠道
-     *    当前不可用）或 `NEVER(Infinity)`。`-1` 既非 `undefined` 也非 `Infinity`，
-     *    且 `Number.isFinite(-1) === true` ⇒ 能穿过宿主与客户端两道守卫，最终
-     *    渲染成 `1/1 07:59过期`（1970 年派生的荒谬时间）。只放行有限且非哨兵的值。
-     */
     let expiryAt: number | undefined
     try {
       expiryAt = await this.expiryOf(choice.provider, signal)
     } catch (error) {
-      // ⚠️ 先让中止原样逃逸（四条判据与 `hasUsableAccountFor` 逐格同构 ——
-      //    含第四条「上游网关 499 口径」，2026-10-12 审计实测补全：
-      //    本处原先只有 name/code 两条，同一份 499 报文会被吞成「倒计时缺席」）。
       signal?.throwIfAborted()
-      if (error !== null && typeof error === 'object') {
-        const candidate = error as { name?: unknown; code?: unknown; message?: unknown }
-        if (candidate.name === 'AbortError' || candidate.code === 'ABORTED') throw error
-        const message = typeof candidate.message === 'string' ? candidate.message : ''
-        if (/aborted request|HTTP_?499/i.test(message)) throw error
-      }
-      // 其余（余额接口抖动等）只让倒计时缺席，不阻断请求。
+      if (isAutoAbortError(error, signal)) throw error
       expiryAt = undefined
     }
     const usableExpiry = typeof expiryAt === 'number' && Number.isFinite(expiryAt) && expiryAt !== UNUSABLE
       ? expiryAt
       : undefined
-    const withExpiry = usableExpiry === undefined ? {} : { expiryAt: usableExpiry }
-    try {
-      const info = await this.ctx.llm.resolveModelInfo(choice.provider, choice.model, signal)
-      const efforts = (info.reasoning?.efforts ?? [])
-        .map((effort) => String(effort.id))
-        .filter((id) => id.length > 0)
-      return { ...choice, efforts, ...withExpiry }
-    } catch {
-      return { ...choice, efforts: [], ...withExpiry }
-    }
+    const models = await this.candidateModelsOf(choice.provider)
+    const catalogModel = models.find((model) => model.id === choice.model)
+    return await this.resolveDispatchTarget(choice, usableExpiry, catalogModel, signal)
   }
 
-  /**
-   * 按目标 provider 转发一次请求，**先翻译思考档位**；并观测「收下请求却零输出」
-   * 的失败形态，命中时**顺位改道下一个 provider 重发一次**（issue IKJW31 的 B 方案）。
-   *
-   * ## 为什么要翻译档位（真实缺陷，用户报障 2026-10-05）
-   *
-   * auto 借用的 `reasoning.efforts` 来自**本次选中的目标模型**（如 zcode 的
-   * `low` / `high` / `max`），但请求里的 `reasoningEffort` 是 harness 依据
-   * **上一次对话**留下的值，可能带着**别的模型族**的档位名（如 TRAE 的
-   * `xhigh`、LobsterAI 的 `light`）。原样转发会被 DSH 按 id 严格校验拦下：
-   *
-   * ```
-   * provider "zcode" model "GLM-5.3-Flash" does not support reasoning effort "xhigh"
-   *   UNSUPPORTED_REASONING_EFFORT
-   * ```
-   *
-   * 改道（带图）或换号后同理 —— 目标换了，档位语义也就跟着变。
-   *
-   * 修法复用仓库既有的 {@link translateReasoningEffort}（本网关
-   * `openai-gateway/messages.ts` 一直在用同一套口径）：
-   * - `exact` → 原样下发；
-   * - `mapped` → 就近落到目标声明的同族档位（**同距取更强**，与仓库口径一致）
-   *   并记一条 warn —— 这是「静默降级」与「静默改语义」之间唯一的区别；
-   * - `unexpressible` → 目标根本没这一族（如要 `off` 而它只声明 `high`）→ **不
-   *   下发**该字段（让上游走它自己的默认），而不是硬塞一个错的；
-   * - `unknown` → 请求值是未登记的怪名字，**删掉该字段**并 warn：让上游按默认
-   *   走，比抛错打断整轮对话更可取（用户改个档位不该让整个任务失败）。
-   *
-   * ## ★ 零输出撞墙的改道（B 方案）
-   *
-   * 判据在 `zero-output-guard.ts`（**唯一权威**）：`max-tokens` **且零输出**。
-   * ⚠️ 必须同时要求零输出 —— 有输出的 `max-tokens` 是「正常答到半截撞了输出
-   * 上限」，那时换目标会**丢掉已产出的正文**（与 `aggregate-adapter.ts` 的
-   * 「已吐内容就不许切换」是同一个安全方向）。
-   */
+  private rememberContextOverflow(provider: string, model: string, estimatedTokens: number): void {
+    if (estimatedTokens <= 0) return
+    const now = this.now()
+    const key = zeroOutputKey(provider, model)
+    const prev = this.contextOverflowByCandidate.get(key)
+    const tokens = prev !== undefined && now - prev.at < AUTO_CONTEXT_OVERFLOW_TTL_MS
+      ? Math.min(prev.tokens, estimatedTokens)
+      : estimatedTokens
+    this.contextOverflowByCandidate.set(key, { tokens, at: now })
+  }
+
+  private runtimeOverflowTokens(provider: string, model: string, now: number): number | undefined {
+    const key = zeroOutputKey(provider, model)
+    const overflow = this.contextOverflowByCandidate.get(key)
+    if (overflow === undefined) return undefined
+    if (now - overflow.at < AUTO_CONTEXT_OVERFLOW_TTL_MS) return overflow.tokens
+    this.contextOverflowByCandidate.delete(key)
+    return undefined
+  }
+
+  private poolWindowSignature(now: number): string {
+    const pool = this.options.accountPool as unknown as {
+      listAccountsByProvider?: (provider: string) => ReadonlyArray<PoolAccountLike>
+      disabledModelsFor?: (provider: string) => ReadonlySet<string>
+    }
+    const parts: string[] = []
+    for (const provider of AUTO_PROVIDERS) {
+      let accounts = '*'
+      let rateLimits = ''
+      if (typeof pool.listAccountsByProvider === 'function') {
+        const list = pool.listAccountsByProvider(provider)
+        accounts = list
+          .map((entry, idx) => {
+            if (entry.enabled === false) return ''
+            const id = entry.id ?? String(idx)
+            return isPolicyBlockedAccount(entry) ? `${id}!B` : id
+          })
+          .filter((item) => item.length > 0)
+          .join(',')
+        const activeLimits: string[] = []
+        for (let idx = 0; idx < list.length; idx += 1) {
+          const entry = list[idx]!
+          if (entry.enabled === false || entry.modelRateLimits === undefined) continue
+          const accountKey = entry.id ?? String(idx)
+          for (const [modelId, raw] of Object.entries(entry.modelRateLimits)) {
+            const until = typeof raw === 'number' ? raw : (raw?.until ?? raw?.blockedUntil ?? 0)
+            if (typeof until === 'number' && until > now) {
+              activeLimits.push(`${accountKey}/${modelId}`)
+            }
+          }
+        }
+        activeLimits.sort()
+        rateLimits = activeLimits.join(',')
+      }
+      const disabled = typeof pool.disabledModelsFor === 'function'
+        ? Array.from(pool.disabledModelsFor(provider)).sort().join(',')
+        : ''
+      parts.push(`${provider}:${accounts}:${disabled}:${rateLimits}`)
+    }
+    const cooldowns: string[] = []
+    for (const [key, until] of this.zeroOutputCooldowns.entries()) {
+      if (until > now) cooldowns.push(key)
+    }
+    cooldowns.sort()
+    const overflows: string[] = []
+    for (const [key, entry] of this.contextOverflowByCandidate.entries()) {
+      if (now - entry.at < AUTO_CONTEXT_OVERFLOW_TTL_MS) overflows.push(`${key}=${entry.tokens}`)
+    }
+    overflows.sort()
+    return `${parts.join('|')}#${cooldowns.join(',')}#${overflows.join(',')}`
+  }
+
+  private exceedsStaticWindow(target: DispatchTarget, estimatedTokens: number): boolean {
+    if (estimatedTokens <= 0) return false
+    return isPositiveWindow(target.contextWindow) && estimatedTokens > target.contextWindow
+  }
+
+  private exceedsRuntimeOverflow(target: DispatchTarget, estimatedTokens: number, now: number): boolean {
+    if (estimatedTokens <= 0) return false
+    const overflowTokens = this.runtimeOverflowTokens(target.provider, target.model, now)
+    return overflowTokens !== undefined && estimatedTokens >= overflowTokens
+  }
+
+  private filterByContextWindow(
+    targets: readonly DispatchTarget[],
+    estimatedTokens: number,
+  ): readonly DispatchTarget[] {
+    if (estimatedTokens <= 0 || targets.length === 0) return targets
+    const now = this.now()
+    const fitting: DispatchTarget[] = []
+    const staticOverflow: DispatchTarget[] = []
+    const runtimeOverflow: DispatchTarget[] = []
+    for (const target of targets) {
+      if (this.exceedsRuntimeOverflow(target, estimatedTokens, now)) {
+        runtimeOverflow.push(target)
+      } else if (this.exceedsStaticWindow(target, estimatedTokens)) {
+        staticOverflow.push(target)
+      } else {
+        fitting.push(target)
+      }
+    }
+    if (fitting.length === 0) {
+      this.ctx.logger?.warn?.(
+        `[jet-hub-auto] 长上下文请求（约 ${Math.round(estimatedTokens / 1000)}k token）：`
+        + `全部 ${targets.length} 个候选的上下文窗口都偏小，仍按优先级尝试（可能被上游拒绝）`,
+      )
+      return [...staticOverflow, ...runtimeOverflow]
+    }
+    if (fitting.length === targets.length) return targets
+    this.ctx.logger?.warn?.(
+      `[jet-hub-auto] 长上下文请求（约 ${Math.round(estimatedTokens / 1000)}k token）：跳过 `
+      + `${targets.length - fitting.length} 个上下文窗口不足的候选，`
+      + `改用 ${fitting.length} 个匹配候选（首个为 ${fitting[0]!.provider}（${fitting[0]!.model}））`,
+    )
+    return [...fitting, ...staticOverflow, ...runtimeOverflow]
+  }
+
+  private nextOverflowFallbackTargets(
+    remaining: readonly DispatchTarget[],
+    exclude: ReadonlySet<string>,
+    estimatedTokens: number,
+  ): readonly DispatchTarget[] {
+    const now = this.now()
+    const available = remaining.filter(
+      (candidate) => !exclude.has(zeroOutputKey(candidate.provider, candidate.model))
+        && !isTargetCoolingDown(this.zeroOutputCooldowns, candidate.provider, candidate.model, now),
+    )
+    const fitting: DispatchTarget[] = []
+    const staticOverflow: DispatchTarget[] = []
+    const runtimeOverflow: DispatchTarget[] = []
+    for (const candidate of available) {
+      if (this.exceedsRuntimeOverflow(candidate, estimatedTokens, now)) {
+        runtimeOverflow.push(candidate)
+      } else if (this.exceedsStaticWindow(candidate, estimatedTokens)) {
+        staticOverflow.push(candidate)
+      } else {
+        fitting.push(candidate)
+      }
+    }
+    return [...fitting, ...staticOverflow, ...runtimeOverflow]
+  }
+
   private async *dispatch(
     target: DispatchTarget,
     options: GenerateOptions,
-    viaImageFallback = false,
-    /** 本次请求内已撞过墙、不得再选的目标（递归传递，避免无限改道）。 */
+    viaImageFallback: boolean,
+    estimatedTokens: number,
+    requireImage: boolean,
+    remaining: readonly DispatchTarget[] = [],
     exclude: ReadonlySet<string> = new Set(),
   ): AsyncIterable<StreamChunk> {
-    // 记录**实际**发出的目标（含带图改道）—— 徽标据此显示「现在在用谁」。
-    //
-    // ⚠️ 必须在**任何** return 之前记，否则带图改道那条路径会漏记（那正是最需要
-    //    徽标准的时刻：用户以为在用 A，实际烧的是 B）。
-    // ⚠️ 与选型缓存 `cached` 的区别：`cached` 存的是**主**目标，带图改道后它仍是
-    //    旧值 ⇒ 徽标若读 `cached` 就会显示错人。故只在这里（真的发出去时）更新。
     this.lastDispatch = {
       provider: target.provider,
       model: target.model,
-      at: this.options.now?.() ?? Date.now(),
+      at: this.now(),
       viaImageFallback,
-      // ⚠️⚠️ **目标自己**的临期时刻，不是主胜者的（见 `DispatchTarget.expiryAt` 的
-      //    长注释：借用主胜者的值会让徽标「渠道 A、倒计时 B」张冠李戴 —— 带图改道时
-      //    两者必然不同，PR !84 复审实测抓到）。
-      //    仅当目标没解析出时刻时才退回主胜者的值（那至少是「同一池里最近会作废的
-      //    额度」，比完全不显示更有信息量）；`Infinity` 经 JSON 会变 `null`，客户端
-      //    本就按 `typeof === 'number'` 判空，故这里原样带着即可。
       ...(target.expiryAt === undefined ? { expiryAt: this.lastExpiryAt } : { expiryAt: target.expiryAt }),
     }
+    const nextExclude = new Set(exclude)
+    nextExclude.add(zeroOutputKey(target.provider, target.model))
     const requested = options.reasoningEffort
     const base = { ...options, provider: target.provider, model: target.model }
     const forwarded = this.withTranslatedEffort(target, base, requested)
     let probe = emptyZeroOutputProbe()
-    // ⚠️ usage **先缓冲**、确认这个候选要留下才补发（PR #122）。
-    // 旧实现直接透传，理由是「对 BlockAssembler 是覆盖式赋值 ⇒ 重发安全」——
-    // 那条事实仍然成立，但「不炸」不等于「语义对」：把**失败候选**的缓存命中量
-    // 发给客户端会被读成「这次请求命中了 X」，而改道后实际用的是另一个账号。
-    // 代价（已登记）：usage 先于正文、且消费者在收到首帧前 abort 时这条 usage 会丢，
-    // 宿主的中断轮因此少记一次用量。两者不能同时要，这里选「宁可少记，不许错记」。
-    let pendingUsage: Extract<StreamChunk, { type: 'usage' }> | undefined
-    for await (const chunk of this.ctx.llm.stream(forwarded)) {
-      probe = noteChunk(probe, chunk)
-      if (chunk.type === 'usage') {
-        pendingUsage = chunk
-        continue
-      }
-      // ⚠️ 判定必须在**透出该终止帧之前**：一旦把 `max-tokens` 交给 harness，
-      //    本轮就结束了（DSH 对 `max-tokens` 不自动重试），改道机会随即消失。
-      if (chunk.type === 'finish' && isZeroOutputWallHit(probe)) {
-        const next = await this.replaceAfterZeroOutput(target, options, exclude)
-        if (next !== undefined) {
-          // 记冷却（跨请求）：否则下一个请求仍会撞同一堵墙（60 秒选型缓存）。
+    let hasVisibleOutput = false
+    const pendingHeadChunks: StreamChunk[] = []
+    try {
+      for await (const chunk of this.ctx.llm.stream(forwarded)) {
+        probe = noteChunk(probe, chunk)
+        if (chunk.type === 'finish' && chunk.reason.kind === 'error') {
+          const failureCode = chunk.reason.failure?.code
+          if (failureCode === 'CONTEXT_WINDOW_EXCEEDED' && estimatedTokens > 0) {
+            this.rememberContextOverflow(target.provider, target.model, estimatedTokens)
+            if (!hasVisibleOutput) {
+              const nextRemaining = this.nextOverflowFallbackTargets(remaining, nextExclude, estimatedTokens)
+              if (nextRemaining.length > 0) {
+                const next = nextRemaining[0]!
+                this.ctx.logger?.warn?.(
+                  `[jet-hub-auto] ${target.provider}（${target.model}）触发上下文窗口超限（约 ${Math.round(estimatedTokens / 1000)}k token），`
+                  + `已避让并改道到 ${next.provider}（${next.model}）重发`,
+                )
+                yield* this.dispatch(
+                  next,
+                  options,
+                  viaImageFallback,
+                  estimatedTokens,
+                  requireImage,
+                  nextRemaining.slice(1),
+                  nextExclude,
+                )
+                return
+              }
+            }
+          }
+          for (const head of pendingHeadChunks) yield head
+          pendingHeadChunks.length = 0
+          yield chunk
+          return
+        }
+        if (chunk.type === 'finish' && isZeroOutputWallHit(probe)) {
           this.zeroOutputCooldowns = noteZeroOutputHit(
             this.zeroOutputCooldowns, target.provider, target.model, this.now(),
           )
-          const nextExclude = new Set(exclude)
-          nextExclude.add(zeroOutputKey(target.provider, target.model))
-          this.ctx.logger?.warn?.(
-            `[jet-hub-auto] ${target.provider}（${target.model}）收下请求却零输出`
-            + `（疑似声明窗口虚高，如 loomy 的 spark-x 曾虚报 1M），`
-            + `已改道到 ${next.provider}（${next.model}）重发；`
-            + `该目标在 ${Math.round(ZERO_OUTPUT_COOLDOWN_MS / 60_000)} 分钟内不再被选`,
+          const now = this.now()
+          const nextRemaining = remaining.filter(
+            (candidate) => !nextExclude.has(zeroOutputKey(candidate.provider, candidate.model))
+              && !isTargetCoolingDown(this.zeroOutputCooldowns, candidate.provider, candidate.model, now),
           )
-          // ⚠️ 参数顺序：第三参是 `viaImageFallback`（我的徽标改动），
-    //    第四参才是上游的 `exclude`（避免无限改道）。
-    //    合并时这里曾退回成 `dispatch(next, options, nextExclude)` —— 那会把
-    //    `Set` 传给 `viaImageFallback`（truthy）⇒ 徽标给**零输出改道**的目标
-    //    误标「（图）」，而它根本没走带图路径。
-    yield* this.dispatch(next, options, false, nextExclude)
-          return
+          const fallbackTarget = nextRemaining.length > 0
+            ? nextRemaining[0]
+            : await this.replaceAfterZeroOutput(target, options, nextExclude, requireImage)
+          if (fallbackTarget !== undefined) {
+            this.ctx.logger?.warn?.(
+              `[jet-hub-auto] ${target.provider}（${target.model}）收下请求却零输出`
+              + `（疑似声明窗口虚高，如 loomy 的 spark-x 曾虚报 1M），`
+              + `已改道到 ${fallbackTarget.provider}（${fallbackTarget.model}）重发；`
+              + `该目标在 ${Math.round(ZERO_OUTPUT_COOLDOWN_MS / 60_000)} 分钟内不再被选`,
+            )
+            yield* this.dispatch(
+              fallbackTarget,
+              options,
+              false,
+              estimatedTokens,
+              requireImage,
+              nextRemaining.slice(1),
+              nextExclude,
+            )
+            return
+          }
+          this.ctx.logger?.warn?.(
+            `[jet-hub-auto] ${target.provider}（${target.model}）收下请求却零输出，`
+            + `但池内已无其他候选可改道；如实上报该失败`,
+          )
         }
-        // 没有下一个候选：**如实透出**这轮的终止帧（不吞掉失败、不伪造成功）。
-        this.ctx.logger?.warn?.(
-          `[jet-hub-auto] ${target.provider}（${target.model}）收下请求却零输出，`
-          + `但池内已无其他候选可改道；如实上报该失败`,
-        )
+        if (!hasVisibleOutput) {
+          if (isMeaningfulVisibleChunk(chunk)) {
+            hasVisibleOutput = true
+            for (const head of pendingHeadChunks) yield head
+            pendingHeadChunks.length = 0
+            yield chunk
+          } else if (chunk.type === 'finish') {
+            for (const head of pendingHeadChunks) yield head
+            pendingHeadChunks.length = 0
+            yield chunk
+          } else {
+            pendingHeadChunks.push(chunk)
+          }
+          continue
+        }
+        yield chunk
       }
-      if (chunk.type === 'finish' && pendingUsage !== undefined) {
-        yield pendingUsage
-        pendingUsage = undefined
+      for (const head of pendingHeadChunks) yield head
+    } catch (error) {
+      if (error instanceof LlmError
+        && error.code === 'CONTEXT_WINDOW_EXCEEDED'
+        && estimatedTokens > 0) {
+        this.rememberContextOverflow(target.provider, target.model, estimatedTokens)
+        if (!hasVisibleOutput) {
+          const nextRemaining = this.nextOverflowFallbackTargets(remaining, nextExclude, estimatedTokens)
+          if (nextRemaining.length > 0) {
+            const next = nextRemaining[0]!
+            this.ctx.logger?.warn?.(
+              `[jet-hub-auto] ${target.provider}（${target.model}）触发上下文窗口超限（约 ${Math.round(estimatedTokens / 1000)}k token），`
+              + `已避让并改道到 ${next.provider}（${next.model}）重发`,
+            )
+            yield* this.dispatch(
+              next,
+              options,
+              viaImageFallback,
+              estimatedTokens,
+              requireImage,
+              nextRemaining.slice(1),
+              nextExclude,
+            )
+            return
+          }
+        }
       }
-      yield chunk
+      for (const head of pendingHeadChunks) yield head
+      pendingHeadChunks.length = 0
+      throw error
     }
-    if (pendingUsage !== undefined) yield pendingUsage
   }
 
-  /**
-   * 零输出撞墙后顺位选下一个目标；无候选时返回 `undefined`。
-   *
-   * ⚠️ 复用 {@link selectProvider}（**同一套临期/可用性/冷却判据**）而不是在这里
-   * 另写一份「挑下一个」—— 那会是同一语义两套实现（本仓库红线），且必然漂移。
-   */
   private async replaceAfterZeroOutput(
     current: DispatchTarget,
     options: GenerateOptions,
     exclude: ReadonlySet<string>,
+    requireImage = false,
   ): Promise<DispatchTarget | undefined> {
     const nextExclude = new Set(exclude)
     nextExclude.add(zeroOutputKey(current.provider, current.model))
@@ -783,11 +1241,10 @@ export class AutoAdapter extends LlmAdapter {
       nextExclude,
     )
     if (picked === undefined) return undefined
-    // 选回自己（同 provider 同 model）没有意义 —— 那会立刻再撞一次同一堵墙。
     if (picked.provider === current.provider && picked.model === current.model) return undefined
-    // ⚠️ 必须经 `dispatchTargetOf` 解析**新目标的档位**：换目标后档位语义跟着变，
-    //    直接把 `AutoChoice` 当目标用会漏掉翻译（编译期就拦住了，见本行）。
-    return await this.dispatchTargetOf(picked, options.signal)
+    const candidate = await this.dispatchTargetOf(picked, options.signal)
+    if (requireImage && candidate.imageCapable !== true) return undefined
+    return candidate
   }
 
   /**
@@ -834,21 +1291,6 @@ export class AutoAdapter extends LlmAdapter {
     return this.options.now?.() ?? Date.now()
   }
 
-  /**
-   * 该 provider 的目录里是否存在**未被彻底关闭**且支持图片的模型。
-   *
-   * 读各适配器 `listModels()` 播报的 `inputModalities`（它内部已应用隐藏/关闭表），
-   * 不看账号余额 —— 余额是 {@link expiryOf} 的事，这里只回答「能不能收图」。
-   */
-  private async providerSupportsImages(provider: string): Promise<boolean> {
-    try {
-      const models = await this.ctx.llm.listModels(provider)
-      return models.some((model) => model.inputModalities?.includes('image') === true)
-    } catch {
-      return false
-    }
-  }
-
   /** auto 从不直接被 stream（总是先经 prepareCall）；兜底抛错而非静默。 */
   async *stream(): AsyncIterable<StreamChunk> {
     throw new LlmError('jet-hub-auto: 请通过模型选择器使用 auto', 'INVALID_REQUEST')
@@ -885,6 +1327,8 @@ export class AutoAdapter extends LlmAdapter {
     const cached = this.cached
     if (cached === undefined) return undefined
     const now = this.options.now?.() ?? Date.now()
+    if (!this.providerModelAvailableSync(cached.choice.provider, cached.choice.model, now)) return undefined
+    if (this.options.accountPool.disabledModelsFor(cached.choice.provider).has(cached.choice.model)) return undefined
     if (isTargetCoolingDown(
       this.zeroOutputCooldowns, cached.choice.provider, cached.choice.model, now,
     )) return undefined
@@ -928,19 +1372,25 @@ export class AutoAdapter extends LlmAdapter {
      * ⚠️ 判据复用 `isTargetCoolingDown`（**唯一权威**在 `zero-output-guard.ts`），
      *    不在这里另写一份时刻比较。
      */
+    const epoch = this.cacheEpoch
     const cachedChoice = this.cached
     const cachedCooling = cachedChoice !== undefined
       && isTargetCoolingDown(
         this.zeroOutputCooldowns, cachedChoice.choice.provider, cachedChoice.choice.model, now,
       )
-    if (cachedChoice !== undefined && !cachedCooling
+    const cachedEnabled = cachedChoice !== undefined
+      && this.providerModelAvailableSync(cachedChoice.choice.provider, cachedChoice.choice.model, now)
+      && !this.options.accountPool.disabledModelsFor(cachedChoice.choice.provider).has(cachedChoice.choice.model)
+    if (cachedChoice !== undefined && cachedEnabled && !cachedCooling
       && now - cachedChoice.at < (this.options.ttlMs ?? AUTO_CHOICE_TTL_MS)) {
       return { choice: cachedChoice.choice, info: this.cachedInfo }
     }
     const picked = await this.selectProvider(signal, choice => this.firstModelOf(choice))
     if (picked?.model === undefined) {
-      this.cached = undefined
-      this.cachedInfo = undefined
+      if (this.cacheEpoch === epoch) {
+        this.cached = undefined
+        this.cachedInfo = undefined
+      }
       return undefined
     }
     const choice: AutoChoice = { provider: picked.provider, model: picked.model }
@@ -948,11 +1398,14 @@ export class AutoAdapter extends LlmAdapter {
     let info: LlmResolvedModelInfo | undefined
     try {
       info = await this.ctx.llm.resolveModelInfo(choice.provider, choice.model, signal)
-    } catch {
+    } catch (error) {
+      if (isAutoAbortError(error, signal)) throw error
       info = undefined
     }
-    this.cached = { at: now, choice }
-    this.cachedInfo = info
+    if (this.cacheEpoch === epoch) {
+      this.cached = { at: now, choice }
+      this.cachedInfo = info
+    }
     return { choice, info }
   }
 
@@ -1163,43 +1616,56 @@ export class AutoAdapter extends LlmAdapter {
    * ⚠️ 必须跳过被关闭的模型（`disabledModelsFor`）—— 关闭即「不可调用」，
    * auto 不能把请求路由过去。
    */
-  async firstModelOf(provider: string): Promise<string | undefined> {
+  private async candidateModelsOf(provider: string): Promise<readonly CatalogCandidateModel[]> {
     const disabled = this.options.accountPool.disabledModelsFor(provider)
     let skipped = 0
-    let best: { id: string; price: number } | undefined
+    const out: CatalogCandidateModel[] = []
     try {
       const models = await this.ctx.llm.listModels(provider)
       for (const model of models) {
         if (typeof model.id !== 'string' || model.id.length === 0) continue
         if (disabled.has(model.id)) { skipped++; continue }
         const price = priceFactorFromName(model.name ?? model.id)
-        if (best === undefined || price < best.price) best = { id: model.id, price }
+        const rawWindow = (model as { contextWindow?: unknown }).contextWindow
+        const contextWindow = isPositiveWindow(rawWindow) ? rawWindow : undefined
+        const imageCapable = model.inputModalities?.includes('image') === true
+        out.push({
+          id: model.id,
+          price,
+          imageCapable,
+          ...(contextWindow === undefined ? {} : { contextWindow }),
+        })
       }
-      if (best !== undefined) {
-        // ⚠️ 这里必须**先**记 warn 再返回：初版把 `return` 写在 warn 之前，那条日志
-        // 在正常路径上永远不执行，注释「跳过不是静默降级」因此完全失真。
+      out.sort((a, b) => a.price - b.price)
+      if (out.length > 0) {
         if (skipped > 0) {
           this.ctx.logger?.warn?.(
             `[jet-hub-auto] ${provider} 目录中的 ${skipped} 个模型已被关闭，已跳过`,
           )
         }
-        // 顺带记下倍率（**零额外开销**：上面那轮循环已经算出来了）。
-        // ⚠️ 必须在这里记，不能等调用方再查一次目录 —— 那是重复的上游请求。
+        const best = out[0]!
         this.rememberPrice(provider, best.id, best.price)
-        return best.id
+        for (let index = 1; index < out.length; index += 1) {
+          const item = out[index]!
+          this.rememberPrice(provider, item.id, item.price)
+        }
+        return out
       }
     } catch (error) {
       this.ctx.logger?.warn?.(`[jet-hub-auto] ${provider} 读取模型目录失败：${String(error)}`)
-      return undefined
+      return []
     }
     if (skipped > 0) {
       this.ctx.logger?.warn?.(
         `[jet-hub-auto] ${provider} 的 ${skipped} 个模型全部被关闭，已退出候选`,
       )
     }
-    // 目录为空 / 全被关闭：如实返回「无可用模型」，由调用方把该 provider 剔除。
-    // ⚠️ 绝不能回落到硬编码 id —— 那正是用户关掉的模型（见方法注释）。
-    return undefined
+    return []
+  }
+
+  async firstModelOf(provider: string): Promise<string | undefined> {
+    const models = await this.candidateModelsOf(provider)
+    return models[0]?.id
   }
 }
 

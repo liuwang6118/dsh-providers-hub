@@ -27,14 +27,20 @@ import { describe, expect, it } from 'vitest'
 import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { dirname, resolve } from 'node:path'
+import { Context } from '@deepseek-ai/cordis'
+import { BlockAssembler, LlmAdapter, LlmRuntime, ToolCallId } from '@deepseek-ai/dsh-llm'
+import type { GenerateOptions, LlmModelInfo, LlmProviderInfo, LlmResolvedModelInfo, StreamChunk } from '@deepseek-ai/dsh-llm'
 import {
   AUTO_CHOICE_TTL_MS,
+  AUTO_CONTEXT_OVERFLOW_TTL_MS,
+  AUTO_FALLBACK_CONTEXT_WINDOW,
   AUTO_MODEL,
   AUTO_PROVIDER,
   AutoAdapter,
   pickSoonestProvider,
   priceFactorFromName,
 } from '../../src/auto-adapter.js'
+import { LlmError } from '../../src/llm-error-compat.js'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const adapterSource = readFileSync(resolve(here, '../../src/auto-adapter.ts'), 'utf8').replace(/\r\n/g, '\n')
@@ -1235,10 +1241,6 @@ describe('auto：目录加载不得被选型阻塞', () => {
       info.inputModalities,
       '★★ 降级路径也必须恒为 text+image',
     ).toEqual(expect.arrayContaining(['text', 'image']))
-    // 反向确认本世界**真的走了降级路径**（否则上一条断言的含义就变了）：
-    // 真实路径的指纹不在，只有保守窗口。
-    // ⚠️ 只断言**这一个不等式**（夹具值 ≠ 生产常量），不把生产常量另钉成字面量 ——
-    //    否则「有人把保守窗口改成夹具值」时本条与第 3 条会**同时**变恒绿。
     expect(
       info.context?.contextWindow,
       '冷启动应返回保守元数据（≠ 目标模型的真实窗口）',
@@ -1294,15 +1296,11 @@ describe('auto：目录加载不得被选型阻塞', () => {
 
     // 时钟未动 ⇒ 缓存**仍在 TTL 窗口内**，唯一能让它失效的理由就是冷却。
     const info = await adapter.resolveModel()
-    // ⛔ 不复核冷却时会返回缓存里那份真实元数据（带 reasoning）⇒ 本条变红。
     expect(info.reasoning, '冷却中的缓存项必须视为过期（降级元数据不带档位）').toBeUndefined()
-    // ⚠️ 双指纹（Minor 1）：只挂 `reasoning` 一个指纹时，将来若给降级路径补上通用档位，
-    //    本条会**静默变恒绿** ⇒ 同时断言保守窗口。
     expect(
       info.context?.contextWindow,
       '冷却中的缓存项必须视为过期（降级元数据的保守窗口指纹）',
     ).not.toBe(REAL_INFO_CONTEXT_WINDOW)
-    // 但模态声明不受影响（恒为 text+image，见第 2 条）。
     expect(info.inputModalities).toEqual(expect.arrayContaining(['text', 'image']))
   })
 
@@ -1344,15 +1342,1376 @@ describe('auto：目录加载不得被选型阻塞', () => {
     // 把时钟推过 TTL（多推 1ms 保证严格超过边界）。
     now = AUTO_NOW + AUTO_CHOICE_TTL_MS + 1
     const stale = await adapter.resolveModel()
-    // ⛔ 删掉 `cachedChoiceFresh` 的 TTL 那一行 ⇒ 仍返回缓存里的真实元数据 ⇒ 本条红。
     expect(
       stale.context?.contextWindow,
       '★★ 缓存过期后必须回落保守窗口（TTL 腿的判别指纹）',
     ).not.toBe(REAL_INFO_CONTEXT_WINDOW)
     expect(stale.reasoning, '★★ 缓存过期后必须回落降级元数据（不带档位）').toBeUndefined()
-    // 身份与模态不受影响（降级路径照常声明，见第 2 条）。
     expect(stale.provider).toBe(AUTO_PROVIDER)
     expect(stale.id).toBe(AUTO_MODEL)
     expect(stale.inputModalities).toEqual(expect.arrayContaining(['text', 'image']))
+  })
+})
+
+describe('auto：动态最大上下文窗口与长上下文按窗口路由', () => {
+  interface ContextRoutingWorld {
+    catalogs: Record<string, Array<{
+      id: string
+      name: string
+      contextWindow?: number
+      inputModalities?: readonly ('text' | 'image')[]
+    }>>
+    windows?: Record<string, number>
+    maxTokens?: Record<string, number>
+    expiries?: Record<string, number>
+    disabled?: Record<string, ReadonlySet<string>>
+    enabledAccounts?: Record<string, boolean>
+    now?: () => number
+    ttlMs?: number
+    stream?: (o: { provider: string; model: string }) => AsyncIterable<{ type: string; text?: string; reason?: { kind?: string } }>
+  }
+
+  function makeContextWorld(world: ContextRoutingWorld) {
+    const sent: string[] = []
+    const warns: string[] = []
+    const ctx = {
+      logger: { warn: (msg: string) => { warns.push(msg) }, error: () => {} },
+      llm: {
+        listModels: async (provider: string) => world.catalogs[provider] ?? [],
+        resolveModelInfo: async (provider: string, id: string) => {
+          const entry = (world.catalogs[provider] ?? []).find((m) => m.id === id)
+          const window = world.windows?.[`${provider}/${id}`] ?? entry?.contextWindow
+          const defaultMaxTokens = world.maxTokens?.[`${provider}/${id}`]
+          return {
+            provider,
+            id,
+            name: entry?.name ?? id,
+            ...(entry?.inputModalities === undefined ? {} : { inputModalities: entry.inputModalities }),
+            ...(window === undefined ? {} : { context: { contextWindow: window } }),
+            ...(defaultMaxTokens === undefined ? {} : { defaultMaxTokens }),
+          }
+        },
+        stream: (o: { provider: string; model: string }) => {
+          sent.push(`${o.provider}/${o.model}`)
+          if (world.stream !== undefined) return world.stream(o)
+          return (async function* () {
+            yield { type: 'text-delta', text: 'ok' }
+            yield { type: 'finish', reason: { kind: 'stop' } }
+          })()
+        },
+      },
+    }
+    const pool = {
+      disabledModelsFor: (provider: string) => world.disabled?.[provider] ?? new Set<string>(),
+      listAccountsByProvider: (provider: string) => (
+        world.enabledAccounts?.[provider] === false ? [{ enabled: false }] : [{ enabled: true }]
+      ),
+      getAvailableAccount: async (provider: string) => (
+        world.enabledAccounts?.[provider] === false
+          ? null
+          : { entry: { id: `${provider}-a1` }, credential: { token: 't' } }
+      ),
+    }
+    const adapter = new AutoAdapter(ctx as never, {
+      accountPool: pool as never,
+      now: world.now ?? (() => AUTO_NOW),
+      ttlMs: world.ttlMs ?? 0,
+    })
+    adapter.expiryOf = async (provider: string) => {
+      if (world.enabledAccounts?.[provider] === false) return -1
+      return world.expiries?.[provider] ?? -1
+    }
+    return { adapter, sent, warns }
+  }
+
+  it('元数据上报保持与选中目标严格同源，冷启动不探测且不混拼跨候选窗口与 defaultMaxTokens', async () => {
+    const { adapter } = makeContextWorld({
+      catalogs: {
+        buddy: [{ id: 'small-128k', name: 'Small · x0.1' }],
+        codearts: [
+          { id: 'mid-200k', name: 'Mid · x0.2' },
+          { id: 'wide-1m', name: 'Wide · x0.5' },
+        ],
+      },
+      windows: {
+        'buddy/small-128k': 128_000,
+        'codearts/mid-200k': 200_000,
+        'codearts/wide-1m': 1_000_000,
+      },
+      maxTokens: {
+        'buddy/small-128k': 32_000,
+        'codearts/wide-1m': 128_000,
+      },
+      expiries: { buddy: 100, codearts: 500 },
+      ttlMs: AUTO_CHOICE_TTL_MS,
+    })
+
+    adapter.expiryOf = () => new Promise<number>(() => {})
+    const cold = await adapter.resolveModel()
+    expect(cold.context?.contextWindow).toBe(AUTO_FALLBACK_CONTEXT_WINDOW)
+    expect(cold.defaultMaxTokens).toBeUndefined()
+
+    adapter.expiryOf = async (provider: string) => (
+      provider === 'buddy' ? 100 : provider === 'codearts' ? 500 : -1
+    )
+    const prepared = await adapter.prepareCall(AUTO_PROVIDER, AUTO_MODEL)
+    expect(prepared.model.context?.contextWindow).toBe(128_000)
+    expect(prepared.model.defaultMaxTokens).toBe(32_000)
+
+    const warm = await adapter.resolveModel()
+    expect(warm.context?.contextWindow).toBe(128_000)
+    expect(warm.defaultMaxTokens).toBe(32_000)
+  })
+
+  it('没有任何可用候选声明窗口时回落 AUTO_FALLBACK_CONTEXT_WINDOW', async () => {
+    const { adapter } = makeContextWorld({
+      catalogs: { buddy: [{ id: 'no-window', name: 'NoWin · x0.5' }] },
+      expiries: { buddy: 100 },
+    })
+    const info = await adapter.resolveModel()
+    expect(info.context?.contextWindow).toBe(AUTO_FALLBACK_CONTEXT_WINDOW)
+  })
+
+  it('短上下文用临期小窗口候选，长上下文自动跳过小窗口切到跨渠道大窗口候选', async () => {
+    const { adapter, sent, warns } = makeContextWorld({
+      catalogs: {
+        buddy: [{ id: 'm-128k', name: 'M128 · x0.1' }],
+        codearts: [{ id: 'm-1m', name: 'M1M · x0.5' }],
+      },
+      windows: {
+        'buddy/m-128k': 128_000,
+        'codearts/m-1m': 1_000_000,
+      },
+      expiries: { buddy: 100, codearts: 500 },
+    })
+
+    const shortCall = await adapter.prepareCall(AUTO_PROVIDER, AUTO_MODEL)
+    for await (const _ of shortCall.stream({ messages: [userMessage('short prompt')] } as never)) {}
+    expect(sent).toEqual(['buddy/m-128k'])
+
+    sent.length = 0
+    const longText = 'x'.repeat(600_000)
+    const longCall = await adapter.prepareCall(AUTO_PROVIDER, AUTO_MODEL)
+    for await (const _ of longCall.stream({ messages: [userMessage(longText)] } as never)) {}
+    expect(sent).toEqual(['codearts/m-1m'])
+    expect(warns.some((w) => w.includes('跳过 1 个上下文窗口不足的候选'))).toBe(true)
+  })
+
+  it('同渠道最便宜模型窗口不足时，长上下文优先切到同渠道更大窗口模型', async () => {
+    const { adapter, sent } = makeContextWorld({
+      catalogs: {
+        buddy: [
+          { id: 'cheap-128k', name: 'Cheap · x0.1' },
+          { id: 'wide-1m', name: 'Wide · x0.5' },
+        ],
+        codearts: [{ id: 'fallback-1m', name: 'Fallback · x0.2' }],
+      },
+      windows: {
+        'buddy/cheap-128k': 128_000,
+        'buddy/wide-1m': 1_000_000,
+        'codearts/fallback-1m': 1_000_000,
+      },
+      expiries: { buddy: 100, codearts: 900 },
+    })
+
+    const call = await adapter.prepareCall(AUTO_PROVIDER, AUTO_MODEL)
+    const longText = 'x'.repeat(600_000)
+    for await (const _ of call.stream({ messages: [userMessage(longText)] } as never)) {}
+    expect(sent).toEqual(['buddy/wide-1m'])
+  })
+
+  it('带图长上下文同时满足图片模态与上下文窗口过滤', async () => {
+    const { adapter, sent } = makeContextWorld({
+      catalogs: {
+        buddy: [{ id: 'text-1m', name: 'Text1M · x0.1', inputModalities: ['text'] }],
+        loomy: [{ id: 'vl-128k', name: 'VL128 · x0.1', inputModalities: ['text', 'image'] }],
+        codearts: [{ id: 'vl-1m', name: 'VL1M · x0.5', inputModalities: ['text', 'image'] }],
+      },
+      windows: {
+        'buddy/text-1m': 1_000_000,
+        'loomy/vl-128k': 128_000,
+        'codearts/vl-1m': 1_000_000,
+      },
+      expiries: { buddy: 100, loomy: 200, codearts: 500 },
+    })
+
+    const call = await adapter.prepareCall(AUTO_PROVIDER, AUTO_MODEL)
+    const imagePrompt = {
+      role: 'user',
+      content: [
+        { type: 'text', text: 'x'.repeat(600_000) },
+        { type: 'image', mediaType: 'image/png', data: 'AA==' },
+      ],
+    }
+    for await (const _ of call.stream({ messages: [imagePrompt] } as never)) {}
+    expect(sent).toEqual(['codearts/vl-1m'])
+  })
+
+  it('全部候选窗口都偏小时 fail-open 按原顺序尝试并记录告警', async () => {
+    const { adapter, sent, warns } = makeContextWorld({
+      catalogs: {
+        buddy: [{ id: 'b-128k', name: 'B128 · x0.1' }],
+        codearts: [{ id: 'c-200k', name: 'C200 · x0.2' }],
+      },
+      windows: {
+        'buddy/b-128k': 128_000,
+        'codearts/c-200k': 200_000,
+      },
+      expiries: { buddy: 100, codearts: 200 },
+    })
+
+    const call = await adapter.prepareCall(AUTO_PROVIDER, AUTO_MODEL)
+    const hugeText = 'x'.repeat(1_200_000)
+    for await (const _ of call.stream({ messages: [userMessage(hugeText)] } as never)) {}
+    expect(sent).toEqual(['buddy/b-128k'])
+    expect(warns.some((w) => w.includes('全部 2 个候选的上下文窗口都偏小'))).toBe(true)
+  })
+
+  it('上游抛出 CONTEXT_WINDOW_EXCEEDED 时无可见输出前自动避让重发并按 TTL 记忆超限水位', async () => {
+    let now = AUTO_NOW
+    let buddyShouldOverflow = true
+    const { adapter, sent } = makeContextWorld({
+      catalogs: {
+        buddy: [{ id: 'b-claim-1m', name: 'B · x0.1' }],
+        codearts: [{ id: 'c-real-1m', name: 'C · x0.2' }],
+      },
+      windows: {
+        'buddy/b-claim-1m': 1_000_000,
+        'codearts/c-real-1m': 1_000_000,
+      },
+      expiries: { buddy: 100, codearts: 200 },
+      now: () => now,
+      stream: (o) => {
+        if (o.provider === 'buddy' && buddyShouldOverflow) {
+          return (async function* () {
+            throw new LlmError('context too long', 'CONTEXT_WINDOW_EXCEEDED')
+          })()
+        }
+        return (async function* () {
+          yield { type: 'text-delta', text: `from-${o.provider}` }
+          yield { type: 'finish', reason: { kind: 'stop' } }
+        })()
+      },
+    })
+
+    const mediumText = 'x'.repeat(800_000)
+    const firstCall = await adapter.prepareCall(AUTO_PROVIDER, AUTO_MODEL)
+    const chunks: string[] = []
+    for await (const chunk of firstCall.stream({ messages: [userMessage(mediumText)] } as never)) {
+      if (chunk.type === 'text-delta') chunks.push(chunk.text)
+    }
+    expect(sent).toEqual(['buddy/b-claim-1m', 'codearts/c-real-1m'])
+    expect(chunks).toEqual(['from-codearts'])
+
+    sent.length = 0
+    const secondCall = await adapter.prepareCall(AUTO_PROVIDER, AUTO_MODEL)
+    for await (const _ of secondCall.stream({ messages: [userMessage(mediumText)] } as never)) {}
+    expect(sent).toEqual(['codearts/c-real-1m'])
+
+    sent.length = 0
+    buddyShouldOverflow = false
+    const shortCall = await adapter.prepareCall(AUTO_PROVIDER, AUTO_MODEL)
+    for await (const _ of shortCall.stream({ messages: [userMessage('small')] } as never)) {}
+    expect(sent).toEqual(['buddy/b-claim-1m'])
+
+    sent.length = 0
+    now = AUTO_NOW + AUTO_CONTEXT_OVERFLOW_TTL_MS + 1
+    const afterTtlCall = await adapter.prepareCall(AUTO_PROVIDER, AUTO_MODEL)
+    for await (const _ of afterTtlCall.stream({ messages: [userMessage(mediumText)] } as never)) {}
+    expect(sent).toEqual(['buddy/b-claim-1m'])
+  })
+
+  it('已产出可见输出后再抛出 CONTEXT_WINDOW_EXCEEDED 不得中途切候选', async () => {
+    const { adapter, sent } = makeContextWorld({
+      catalogs: {
+        buddy: [{ id: 'b-1m', name: 'B · x0.1' }],
+        codearts: [{ id: 'c-1m', name: 'C · x0.2' }],
+      },
+      windows: {
+        'buddy/b-1m': 1_000_000,
+        'codearts/c-1m': 1_000_000,
+      },
+      expiries: { buddy: 100, codearts: 200 },
+      stream: (o) => {
+        if (o.provider === 'buddy') {
+          return (async function* () {
+            yield { type: 'text-delta', text: 'partial' }
+            throw new LlmError('midstream overflow', 'CONTEXT_WINDOW_EXCEEDED')
+          })()
+        }
+        return (async function* () {
+          yield { type: 'text-delta', text: 'fallback' }
+          yield { type: 'finish', reason: { kind: 'stop' } }
+        })()
+      },
+    })
+
+    const call = await adapter.prepareCall(AUTO_PROVIDER, AUTO_MODEL)
+    await expect(async () => {
+      for await (const _ of call.stream({ messages: [userMessage('x'.repeat(200_000))] } as never)) {}
+    }).rejects.toThrow('midstream overflow')
+    expect(sent).toEqual(['buddy/b-1m'])
+  })
+
+  it('B1+M1: 真实 LlmRuntime 将 CONTEXT_WINDOW_EXCEEDED 转为 finish/error 帧且带前置 block-start 时能干净改道不毒化 BlockAssembler', async () => {
+    const cordis = new Context()
+    const runtime = new LlmRuntime(cordis)
+    const sent: string[] = []
+    let now = AUTO_NOW
+
+    class BuddyStubAdapter extends LlmAdapter {
+      providerInfo(): LlmProviderInfo { return { id: 'buddy', name: 'Buddy' } }
+      async listModels(): Promise<readonly LlmModelInfo[]> {
+        return [{ provider: 'buddy', id: 'b-1m', name: 'B1M · x0.1', inputModalities: ['text'] }]
+      }
+      async resolveModel(): Promise<LlmResolvedModelInfo> {
+        return {
+          provider: 'buddy',
+          id: 'b-1m',
+          name: 'B1M',
+          inputModalities: ['text'],
+          context: { contextWindow: 1_000_000 },
+        }
+      }
+      async *stream(_options: GenerateOptions): AsyncIterable<StreamChunk> {
+        sent.push('buddy/b-1m')
+        yield { type: 'block-start', index: 0, blockType: 'text' }
+        yield { type: 'text-delta', index: 0, text: '' }
+        throw new LlmError('prompt exceeds real limit', 'CONTEXT_WINDOW_EXCEEDED')
+      }
+    }
+
+    class CodeartsStubAdapter extends LlmAdapter {
+      providerInfo(): LlmProviderInfo { return { id: 'codearts', name: 'CodeArts' } }
+      async listModels(): Promise<readonly LlmModelInfo[]> {
+        return [{ provider: 'codearts', id: 'c-1m', name: 'C1M · x0.2', inputModalities: ['text'] }]
+      }
+      async resolveModel(): Promise<LlmResolvedModelInfo> {
+        return {
+          provider: 'codearts',
+          id: 'c-1m',
+          name: 'C1M',
+          inputModalities: ['text'],
+          context: { contextWindow: 1_000_000 },
+        }
+      }
+      async *stream(_options: GenerateOptions): AsyncIterable<StreamChunk> {
+        sent.push('codearts/c-1m')
+        yield { type: 'block-start', index: 0, blockType: 'tool-call' }
+        yield { type: 'tool-call-delta', index: 0, id: ToolCallId('call_1'), name: 'read_file', argumentsDelta: '{"path":"a.ts"}' }
+        yield { type: 'finish', reason: { kind: 'tool-calls' } }
+      }
+    }
+
+    runtime.registerAdapter(['buddy'], new BuddyStubAdapter())
+    runtime.registerAdapter(['codearts'], new CodeartsStubAdapter())
+
+    const pool = {
+      disabledModelsFor: () => new Set<string>(),
+      getAvailableAccount: async (provider: string) => (
+        provider === 'buddy' || provider === 'codearts'
+          ? { entry: { id: `${provider}-a1` }, credential: { token: 't' } }
+          : null
+      ),
+    }
+    const autoAdapter = new AutoAdapter({ llm: runtime, logger: { warn: () => {}, error: () => {} } } as never, {
+      accountPool: pool as never,
+      now: () => now,
+      ttlMs: 0,
+    })
+    autoAdapter.expiryOf = async (provider: string) => (
+      provider === 'buddy' ? 100 : provider === 'codearts' ? 200 : -1
+    )
+    runtime.registerAdapter([AUTO_PROVIDER], autoAdapter)
+
+    const longText = 'x'.repeat(525_000)
+    const assembler = new BlockAssembler()
+    const chunks1: StreamChunk[] = []
+    for await (const chunk of runtime.stream({
+      provider: AUTO_PROVIDER,
+      model: AUTO_MODEL,
+      messages: [userMessage(longText)],
+    } as never)) {
+      chunks1.push(chunk)
+      assembler.push(chunk)
+    }
+
+    expect(sent).toEqual(['buddy/b-1m', 'codearts/c-1m'])
+    const blocks = assembler.blocks()
+    expect(blocks).toHaveLength(1)
+    expect(blocks[0]?.type).toBe('tool-call')
+    expect(chunks1.some((c) => c.type === 'finish' && c.reason.kind === 'tool-calls')).toBe(true)
+
+    sent.length = 0
+    for await (const _ of runtime.stream({
+      provider: AUTO_PROVIDER,
+      model: AUTO_MODEL,
+      messages: [userMessage(longText)],
+    } as never)) {}
+    expect(sent).toEqual(['codearts/c-1m'])
+
+    now = AUTO_NOW + AUTO_CONTEXT_OVERFLOW_TTL_MS + 1
+    sent.length = 0
+    for await (const _ of runtime.stream({
+      provider: AUTO_PROVIDER,
+      model: AUTO_MODEL,
+      messages: [userMessage(longText)],
+    } as never)) {}
+    expect(sent).toEqual(['buddy/b-1m', 'codearts/c-1m'])
+  })
+
+  it('H1+H3: 声明1M但150k溢出的A失败时立即回退到声明128k的B，后续直接命中B且上报精确128k而非149999', async () => {
+    const { adapter, sent } = makeContextWorld({
+      catalogs: {
+        buddy: [{ id: 'a-1m', name: 'A · x0.1' }],
+        codearts: [{ id: 'b-128k', name: 'B · x0.2' }],
+      },
+      windows: {
+        'buddy/a-1m': 1_000_000,
+        'codearts/b-128k': 128_000,
+      },
+      expiries: { buddy: 100, codearts: 200 },
+      ttlMs: AUTO_CHOICE_TTL_MS,
+      stream: (o) => {
+        if (o.provider === 'buddy') {
+          return (async function* () {
+            yield { type: 'block-start', index: 0, blockType: 'text' }
+            yield {
+              type: 'finish',
+              reason: { kind: 'error', failure: { code: 'CONTEXT_WINDOW_EXCEEDED', message: 'real limit 140k' } },
+            }
+          })()
+        }
+        return (async function* () {
+          yield { type: 'text-delta', text: 'b-answered' }
+          yield { type: 'finish', reason: { kind: 'stop' } }
+        })()
+      },
+    })
+
+    const prompt150k = 'x'.repeat(525_000)
+
+    const call1 = await adapter.prepareCall(AUTO_PROVIDER, AUTO_MODEL)
+    const out1: string[] = []
+    for await (const chunk of call1.stream({ messages: [userMessage(prompt150k)] } as never)) {
+      if (chunk.type === 'text-delta') out1.push(chunk.text)
+    }
+    expect(sent).toEqual(['buddy/a-1m', 'codearts/b-128k'])
+    expect(out1).toEqual(['b-answered'])
+
+    sent.length = 0
+    const call2 = await adapter.prepareCall(AUTO_PROVIDER, AUTO_MODEL)
+    for await (const _ of call2.stream({ messages: [userMessage(prompt150k)] } as never)) {}
+    expect(sent).toEqual(['codearts/b-128k'])
+
+    sent.length = 0
+    const call3 = await adapter.prepareCall(AUTO_PROVIDER, AUTO_MODEL)
+    for await (const _ of call3.stream({ messages: [userMessage(prompt150k)] } as never)) {}
+    expect(sent).toEqual(['codearts/b-128k'])
+  })
+
+  it('溢出改道后保持元数据与缓存胜者同源，绝不混拼 A 的 defaultMaxTokens 与他处窗口导致压缩预算异常', async () => {
+    const prompt150k = 'x'.repeat(525_000)
+
+    const { adapter, sent } = makeContextWorld({
+      catalogs: {
+        buddy: [{ id: 'a-1m', name: 'A · x0.1' }],
+        codearts: [{ id: 'b-64k', name: 'B · x0.2' }],
+      },
+      windows: {
+        'buddy/a-1m': 1_000_000,
+        'codearts/b-64k': 64_000,
+      },
+      maxTokens: {
+        'buddy/a-1m': 128_000,
+        'codearts/b-64k': 8_192,
+      },
+      expiries: { buddy: 100, codearts: 200 },
+      ttlMs: AUTO_CHOICE_TTL_MS,
+      stream: (o) => {
+        if (o.provider === 'buddy') {
+          return (async function* () {
+            yield {
+              type: 'finish',
+              reason: { kind: 'error', failure: { code: 'CONTEXT_WINDOW_EXCEEDED', message: 'real limit 100k' } },
+            }
+          })()
+        }
+        return (async function* () {
+          yield { type: 'text-delta', text: 'b-ok' }
+          yield { type: 'finish', reason: { kind: 'stop' } }
+        })()
+      },
+    })
+
+    const first = await adapter.prepareCall(AUTO_PROVIDER, AUTO_MODEL)
+    expect(first.model.context?.contextWindow).toBe(1_000_000)
+    expect(first.model.defaultMaxTokens).toBe(128_000)
+    for await (const _ of first.stream({ messages: [userMessage(prompt150k)] } as never)) {}
+    expect(sent).toEqual(['buddy/a-1m', 'codearts/b-64k'])
+
+    const resolved = await adapter.resolveModel()
+    const prepared = (await adapter.prepareCall(AUTO_PROVIDER, AUTO_MODEL)).model
+    expect(resolved.context?.contextWindow).toBe(1_000_000)
+    expect(resolved.defaultMaxTokens).toBe(128_000)
+    expect(prepared.context?.contextWindow).toBe(1_000_000)
+    expect(prepared.defaultMaxTokens).toBe(128_000)
+    expect(resolved.context!.contextWindow - resolved.defaultMaxTokens!).toBeGreaterThanOrEqual(78_020)
+  })
+
+  it('B3+P4: 同渠道全溢出后较窄候选不被剪枝，后续中等长上下文从虚报大窗口 m0 顺位改道到真实可用 m1', async () => {
+    const { adapter, sent } = makeContextWorld({
+      catalogs: {
+        zcode: [
+          { id: 'm0-512k', name: 'M0 · x0.1' },
+          { id: 'm1-128k', name: 'M1 · x0.2' },
+        ],
+      },
+      windows: {
+        'zcode/m0-512k': 512_000,
+        'zcode/m1-128k': 128_000,
+      },
+      expiries: { zcode: 100 },
+      ttlMs: AUTO_CHOICE_TTL_MS,
+      stream: (o) => {
+        if (o.model === 'm0-512k') {
+          return (async function* () {
+            yield {
+              type: 'finish',
+              reason: { kind: 'error', failure: { code: 'CONTEXT_WINDOW_EXCEEDED', message: 'real limit 50k' } },
+            }
+          })()
+        }
+        return (async function* () {
+          if (currentPrompt === '150k') {
+            yield {
+              type: 'finish',
+              reason: { kind: 'error', failure: { code: 'CONTEXT_WINDOW_EXCEEDED', message: 'real limit 128k' } },
+            }
+            return
+          }
+          yield { type: 'text-delta', text: 'm1-ok' }
+          yield { type: 'finish', reason: { kind: 'stop' } }
+        })()
+      },
+    })
+
+    let currentPrompt = '150k'
+    const c1 = await adapter.prepareCall(AUTO_PROVIDER, AUTO_MODEL)
+    for await (const _ of c1.stream({ messages: [userMessage('x'.repeat(525_000))] } as never)) {}
+    expect(sent).toEqual(['zcode/m0-512k', 'zcode/m1-128k'])
+
+    sent.length = 0
+    currentPrompt = '100k'
+    const c2 = await adapter.prepareCall(AUTO_PROVIDER, AUTO_MODEL)
+    const texts: string[] = []
+    for await (const chunk of c2.stream({ messages: [userMessage('x'.repeat(350_000))] } as never)) {
+      if (chunk.type === 'text-delta') texts.push(chunk.text)
+    }
+    expect(sent).toEqual(['zcode/m0-512k', 'zcode/m1-128k'])
+    expect(texts).toEqual(['m1-ok'])
+  })
+
+  it('H2: 零输出墙兜底不被窗口过滤掐断，小窗口候选仍能救场', async () => {
+    const { adapter, sent } = makeContextWorld({
+      catalogs: {
+        buddy: [{ id: 'a-1m', name: 'A · x0.1' }],
+        codearts: [{ id: 'b-128k', name: 'B · x0.2' }],
+      },
+      windows: {
+        'buddy/a-1m': 1_000_000,
+        'codearts/b-128k': 128_000,
+      },
+      expiries: { buddy: 100, codearts: 200 },
+      stream: (o) => {
+        if (o.provider === 'buddy') {
+          return (async function* () {
+            yield { type: 'usage' }
+            yield { type: 'finish', reason: { kind: 'max-tokens' } }
+          })()
+        }
+        return (async function* () {
+          yield { type: 'text-delta', text: 'rescued' }
+          yield { type: 'finish', reason: { kind: 'stop' } }
+        })()
+      },
+    })
+
+    const call = await adapter.prepareCall(AUTO_PROVIDER, AUTO_MODEL)
+    const texts: string[] = []
+    for await (const chunk of call.stream({ messages: [userMessage('x'.repeat(525_000))] } as never)) {
+      if (chunk.type === 'text-delta') texts.push(chunk.text)
+    }
+    expect(sent).toEqual(['buddy/a-1m', 'codearts/b-128k'])
+    expect(texts).toEqual(['rescued'])
+  })
+
+  it('H3+B4+观察2: 冷启动零探测，prepareCall 探测到 UNUSABLE 后在默认 TTL 30s~60s 区间内仍保持一致剔除', async () => {
+    let now = AUTO_NOW
+    const catalogs: Record<string, Array<{ id: string; name: string }>> = {
+      buddy: [{ id: 'b-128k', name: 'B · x0.1' }],
+      zcode: [{ id: 'z-2m', name: 'Z · x0.1' }],
+    }
+    const windows: Record<string, number> = {
+      'buddy/b-128k': 128_000,
+      'zcode/z-2m': 2_000_000,
+    }
+    const ctx = {
+      logger: { warn: () => {}, error: () => {} },
+      llm: {
+        listModels: async (provider: string) => catalogs[provider] ?? [],
+        resolveModelInfo: async (provider: string, id: string) => ({
+          provider,
+          id,
+          context: { contextWindow: windows[`${provider}/${id}`] },
+        }),
+        stream: () => (async function* () { yield { type: 'finish', reason: { kind: 'stop' } } })(),
+      },
+    }
+    const pool = {
+      disabledModelsFor: () => new Set<string>(),
+      listAccountsByProvider: () => [{ id: 'a1', enabled: true }],
+      getAvailableAccount: async () => ({ entry: { id: 'a1' }, credential: { token: 't' } }),
+    }
+    const adapter = new AutoAdapter(ctx as never, {
+      accountPool: pool as never,
+      now: () => now,
+    })
+
+    adapter.expiryOf = () => new Promise<number>(() => {})
+    const coldBeforePrepare = await adapter.resolveModel()
+    expect(coldBeforePrepare.context?.contextWindow).toBe(AUTO_FALLBACK_CONTEXT_WINDOW)
+
+    adapter.expiryOf = async (provider: string) => (provider === 'buddy' ? 100 : -1)
+    const prepared = await adapter.prepareCall(AUTO_PROVIDER, AUTO_MODEL)
+    expect(prepared.model.context?.contextWindow).toBe(128_000)
+
+    now = AUTO_NOW + 35_000
+    expect((await adapter.resolveModel()).context?.contextWindow).toBe(128_000)
+    expect((await adapter.prepareCall(AUTO_PROVIDER, AUTO_MODEL)).model.context?.contextWindow).toBe(128_000)
+  })
+
+  it('M1: 空 text-delta 与空 block-end 不阻断改道，但非空可见输出后 finish/error 不改道', async () => {
+    const { adapter: a1, sent: sent1 } = makeContextWorld({
+      catalogs: {
+        buddy: [{ id: 'b-1m', name: 'B · x0.1' }],
+        codearts: [{ id: 'c-1m', name: 'C · x0.2' }],
+      },
+      windows: { 'buddy/b-1m': 1_000_000, 'codearts/c-1m': 1_000_000 },
+      expiries: { buddy: 100, codearts: 200 },
+      stream: (o) => {
+        if (o.provider === 'buddy') {
+          return (async function* () {
+            yield { type: 'block-start', index: 0, blockType: 'text' }
+            yield { type: 'text-delta', text: '' }
+            yield { type: 'block-end', block: { type: 'text', text: '' } } as never
+            yield { type: 'finish', reason: { kind: 'error', failure: { code: 'CONTEXT_WINDOW_EXCEEDED', message: 'too long' } } } as never
+          })()
+        }
+        return (async function* () {
+          yield { type: 'text-delta', text: 'clean-b' }
+          yield { type: 'finish', reason: { kind: 'stop' } }
+        })()
+      },
+    })
+    const c1 = await a1.prepareCall(AUTO_PROVIDER, AUTO_MODEL)
+    const out1: string[] = []
+    for await (const chunk of c1.stream({ messages: [userMessage('x'.repeat(200_000))] } as never)) {
+      if (chunk.type === 'text-delta') out1.push(chunk.text)
+    }
+    expect(sent1).toEqual(['buddy/b-1m', 'codearts/c-1m'])
+    expect(out1).toEqual(['clean-b'])
+
+    const { adapter: a2, sent: sent2 } = makeContextWorld({
+      catalogs: {
+        buddy: [{ id: 'b-1m', name: 'B · x0.1' }],
+        codearts: [{ id: 'c-1m', name: 'C · x0.2' }],
+      },
+      windows: { 'buddy/b-1m': 1_000_000, 'codearts/c-1m': 1_000_000 },
+      expiries: { buddy: 100, codearts: 200 },
+      stream: (o) => {
+        if (o.provider === 'buddy') {
+          return (async function* () {
+            yield { type: 'text-delta', text: 'already-started' }
+            yield { type: 'finish', reason: { kind: 'error', failure: { code: 'CONTEXT_WINDOW_EXCEEDED', message: 'midstream' } } } as never
+          })()
+        }
+        return (async function* () {
+          yield { type: 'text-delta', text: 'should-not-run' }
+          yield { type: 'finish', reason: { kind: 'stop' } }
+        })()
+      },
+    })
+    const c2 = await a2.prepareCall(AUTO_PROVIDER, AUTO_MODEL)
+    const chunks2: Array<{ type: string }> = []
+    for await (const chunk of c2.stream({ messages: [userMessage('x'.repeat(200_000))] } as never)) {
+      chunks2.push(chunk)
+    }
+    expect(sent2).toEqual(['buddy/b-1m'])
+    expect(chunks2.some((c) => c.type === 'finish')).toBe(true)
+  })
+
+  it('M2: TTL 内热 prepareCall 与 resolveModel 复用缓存不重复放大 resolveModelInfo', async () => {
+    let resolveCalls = 0
+    const ctx = {
+      logger: { warn: () => {}, error: () => {} },
+      llm: {
+        listModels: async (provider: string) => (
+          provider === 'buddy'
+            ? [{ id: 'm1', name: 'M1 · x0.1' }, { id: 'm2', name: 'M2 · x0.2' }]
+            : provider === 'codearts'
+              ? [{ id: 'c1', name: 'C1 · x0.1' }]
+              : []
+        ),
+        resolveModelInfo: async (provider: string, id: string) => {
+          resolveCalls += 1
+          return {
+            provider,
+            id,
+            context: { contextWindow: id === 'm2' ? 1_000_000 : 200_000 },
+          }
+        },
+        stream: () => (async function* () { yield { type: 'finish', reason: { kind: 'stop' } } })(),
+      },
+    }
+    const pool = {
+      disabledModelsFor: () => new Set<string>(),
+      getAvailableAccount: async () => ({ entry: { id: 'a1' }, credential: { token: 't' } }),
+    }
+    const adapter = new AutoAdapter(ctx as never, {
+      accountPool: pool as never,
+      now: () => AUTO_NOW,
+      ttlMs: AUTO_CHOICE_TTL_MS,
+    })
+    adapter.expiryOf = async (provider: string) => (provider === 'buddy' ? 100 : provider === 'codearts' ? 200 : -1)
+
+    const cold = await adapter.resolveModel()
+    expect(cold.context?.contextWindow).toBe(AUTO_FALLBACK_CONTEXT_WINDOW)
+    expect(resolveCalls).toBe(0)
+
+    const p1 = await adapter.prepareCall(AUTO_PROVIDER, AUTO_MODEL)
+    expect(p1.model.context?.contextWindow).toBe(200_000)
+    const afterFirstPrepare = resolveCalls
+    expect(afterFirstPrepare).toBeLessThanOrEqual(4)
+
+    await adapter.prepareCall(AUTO_PROVIDER, AUTO_MODEL)
+    const r2 = await adapter.resolveModel()
+    expect(r2.context?.contextWindow).toBe(200_000)
+    expect(resolveCalls).toBe(afterFirstPrepare)
+  })
+
+  it('P1: warm 缓存 info 无 context 时与 base 行为一致不凭空伪造窗口', async () => {
+    const { adapter } = makeContextWorld({
+      catalogs: { buddy: [{ id: 'no-win', name: 'NoWin · x0.1' }] },
+      expiries: { buddy: 100 },
+      ttlMs: AUTO_CHOICE_TTL_MS,
+    })
+    await adapter.prepareCall(AUTO_PROVIDER, AUTO_MODEL)
+    const warm = await adapter.resolveModel()
+    expect(warm.context).toBeUndefined()
+  })
+
+  it('P2: 单渠道超过 12 个模型且 1M 宽窗口排在第 15 位时不被截断，长上下文路由正常命中', async () => {
+    const buddyModels = Array.from({ length: 14 }, (_, i) => ({
+      id: `small-${i + 1}`,
+      name: `Small ${i + 1} · x0.${String(i + 1).padStart(2, '0')}`,
+    }))
+    buddyModels.push({ id: 'wide-1m-15th', name: 'Wide15 · x0.99' })
+    const windows: Record<string, number> = {}
+    for (let i = 1; i <= 14; i += 1) windows[`buddy/small-${i}`] = 100_000
+    windows['buddy/wide-1m-15th'] = 1_000_000
+
+    const { adapter, sent } = makeContextWorld({
+      catalogs: { buddy: buddyModels },
+      windows,
+      expiries: { buddy: 100 },
+    })
+
+    const call = await adapter.prepareCall(AUTO_PROVIDER, AUTO_MODEL)
+    for await (const _ of call.stream({ messages: [userMessage('x'.repeat(1_050_000))] } as never)) {}
+    expect(sent).toEqual(['buddy/wide-1m-15th'])
+  })
+
+  it('P3: 单候选窗口偏小时 fail-open 仍输出 warn 日志', async () => {
+    const { adapter, sent, warns } = makeContextWorld({
+      catalogs: { buddy: [{ id: 'only-128k', name: 'Only · x0.1' }] },
+      windows: { 'buddy/only-128k': 128_000 },
+      expiries: { buddy: 100 },
+    })
+
+    const call = await adapter.prepareCall(AUTO_PROVIDER, AUTO_MODEL)
+    for await (const _ of call.stream({ messages: [userMessage('x'.repeat(600_000))] } as never)) {}
+    expect(sent).toEqual(['buddy/only-128k'])
+    expect(warns.some((w) => w.includes('全部 1 个候选的上下文窗口都偏小'))).toBe(true)
+  })
+
+  it('B1+B6: 冷启动零探测，TTL 内热 prepareCall 与 30 次 resolveModel 零额外探测，过 60s TTL 回落保守窗口', async () => {
+    let now = AUTO_NOW
+    let listCalls = 0
+    let resolveCalls = 0
+    let accountCalls = 0
+    let expiryCalls = 0
+    let buddyWindow = 128_000
+    const ctx = {
+      logger: { warn: () => {}, error: () => {} },
+      llm: {
+        listModels: async (provider: string) => {
+          listCalls += 1
+          return Array.from({ length: 12 }, (_, idx) => ({
+            id: `${provider}-m${idx + 1}`,
+            name: `${provider}-${idx + 1} · x0.${String(idx + 1).padStart(2, '0')}`,
+          }))
+        },
+        resolveModelInfo: async (provider: string, id: string) => {
+          resolveCalls += 1
+          return {
+            provider,
+            id,
+            context: { contextWindow: provider === 'buddy' && id === 'buddy-m1' ? buddyWindow : 1_000_000 },
+          }
+        },
+        stream: () => (async function* () { yield { type: 'finish', reason: { kind: 'stop' } } })(),
+      },
+    }
+    const pool = {
+      disabledModelsFor: () => new Set<string>(),
+      listAccountsByProvider: (provider: string) => [{ id: `${provider}-a1`, enabled: true }],
+      getAvailableAccount: async (provider: string) => {
+        accountCalls += 1
+        return { entry: { id: `${provider}-a1` }, credential: { token: 't' } }
+      },
+    }
+    const adapter = new AutoAdapter(ctx as never, {
+      accountPool: pool as never,
+      now: () => now,
+      ttlMs: AUTO_CHOICE_TTL_MS,
+    })
+    adapter.expiryOf = async (provider: string) => {
+      expiryCalls += 1
+      return provider === 'buddy' ? 100 : 500
+    }
+
+    const cold = await adapter.resolveModel()
+    expect(cold.context?.contextWindow).toBe(AUTO_FALLBACK_CONTEXT_WINDOW)
+    expect(listCalls).toBe(0)
+    expect(resolveCalls).toBe(0)
+    expect(accountCalls).toBe(0)
+    expect(expiryCalls).toBe(0)
+
+    const p1 = await adapter.prepareCall(AUTO_PROVIDER, AUTO_MODEL)
+    expect(p1.model.context?.contextWindow).toBe(128_000)
+    const listAfterWarm = listCalls
+    const resolveAfterWarm = resolveCalls
+    const accountAfterWarm = accountCalls
+
+    const p2 = await adapter.prepareCall(AUTO_PROVIDER, AUTO_MODEL)
+    expect(p2.model.context?.contextWindow).toBe(128_000)
+    expect(listCalls).toBe(listAfterWarm + 1)
+    expect(resolveCalls).toBe(resolveAfterWarm)
+    expect(accountCalls).toBe(accountAfterWarm)
+
+    for (let i = 0; i < 30; i += 1) {
+      now += 1_000
+      const info = await adapter.resolveModel()
+      expect(info.context?.contextWindow).toBe(128_000)
+    }
+    expect(listCalls).toBe(listAfterWarm + 1)
+    expect(resolveCalls).toBe(resolveAfterWarm)
+    expect(accountCalls).toBe(accountAfterWarm)
+
+    buddyWindow = 256_000
+    now = AUTO_NOW + AUTO_CHOICE_TTL_MS + 1
+    const afterTtl = await adapter.resolveModel()
+    expect(afterTtl.context?.contextWindow).toBe(200_000)
+    expect(listCalls).toBe(listAfterWarm + 1)
+    expect(resolveCalls).toBe(resolveAfterWarm)
+    expect(accountCalls).toBe(accountAfterWarm)
+
+    const p3 = await adapter.prepareCall(AUTO_PROVIDER, AUTO_MODEL)
+    expect(p3.model.context?.contextWindow).toBe(256_000)
+    expect((await adapter.resolveModel()).context?.contextWindow).toBe(256_000)
+  })
+
+  it('P2残余: 主候选写入 modelRateLimits 或 policyBlockedAtMs 后，resolveModel/prepareCall/stream 立即失效重选且不派发受限目标', async () => {
+    let now = AUTO_NOW
+    const sent: string[] = []
+    const buddyAccount: {
+      id: string
+      enabled: boolean
+      policyBlockedAtMs?: number
+      modelRateLimits?: Record<string, number>
+    } = { id: 'buddy-1', enabled: true }
+    const ctx = {
+      logger: { warn: () => {}, error: () => {} },
+      llm: {
+        listModels: async (provider: string) => (
+          provider === 'buddy'
+            ? [{ id: 'b-2m', name: 'B · x0.1' }]
+            : provider === 'codearts'
+              ? [{ id: 'c-256k', name: 'C · x0.2' }]
+              : []
+        ),
+        resolveModelInfo: async (provider: string, id: string) => ({
+          provider,
+          id,
+          context: { contextWindow: provider === 'buddy' ? 2_000_000 : 256_000 },
+        }),
+        stream: (o: { provider: string; model: string }) => {
+          sent.push(`${o.provider}/${o.model}`)
+          return (async function* () { yield { type: 'finish', reason: { kind: 'stop' } } })()
+        },
+      },
+    }
+    const pool = {
+      disabledModelsFor: () => new Set<string>(),
+      listAccountsByProvider: (provider: string) => (
+        provider === 'buddy'
+          ? [buddyAccount]
+          : provider === 'codearts'
+            ? [{ id: 'codearts-1', enabled: true }]
+            : []
+      ),
+      getAvailableAccount: async (provider: string, modelId: string) => {
+        if (provider === 'buddy') {
+          if (buddyAccount.policyBlockedAtMs !== undefined) return null
+          if ((buddyAccount.modelRateLimits?.[modelId] ?? 0) > now) return null
+          return { entry: buddyAccount, credential: { token: 't' } }
+        }
+        if (provider === 'codearts') return { entry: { id: 'codearts-1' }, credential: { token: 't' } }
+        return null
+      },
+    }
+    const adapter = new AutoAdapter(ctx as never, {
+      accountPool: pool as never,
+      now: () => now,
+      ttlMs: AUTO_CHOICE_TTL_MS,
+    })
+    adapter.expiryOf = async (provider: string) => (
+      provider === 'buddy' ? 100 : provider === 'codearts' ? 200 : -1
+    )
+
+    const p1 = await adapter.prepareCall(AUTO_PROVIDER, AUTO_MODEL)
+    expect(p1.model.context?.contextWindow).toBe(2_000_000)
+
+    buddyAccount.modelRateLimits = { 'b-2m': now + 60_000 }
+    expect((await adapter.resolveModel()).context?.contextWindow).toBe(AUTO_FALLBACK_CONTEXT_WINDOW)
+    const p2 = await adapter.prepareCall(AUTO_PROVIDER, AUTO_MODEL)
+    expect(p2.model.context?.contextWindow).toBe(256_000)
+    for await (const _ of p2.stream({ messages: [userMessage('hi')] } as never)) {}
+    expect(sent).toEqual(['codearts/c-256k'])
+
+    delete buddyAccount.modelRateLimits
+    now += AUTO_CHOICE_TTL_MS + 1
+    const p3 = await adapter.prepareCall(AUTO_PROVIDER, AUTO_MODEL)
+    expect(p3.model.context?.contextWindow).toBe(2_000_000)
+
+    sent.length = 0
+    buddyAccount.policyBlockedAtMs = now
+    expect((await adapter.resolveModel()).context?.contextWindow).toBe(AUTO_FALLBACK_CONTEXT_WINDOW)
+    const p4 = await adapter.prepareCall(AUTO_PROVIDER, AUTO_MODEL)
+    expect(p4.model.context?.contextWindow).toBe(256_000)
+    for await (const _ of p4.stream({ messages: [userMessage('hi')] } as never)) {}
+    expect(sent).toEqual(['codearts/c-256k'])
+  })
+
+  it('B8+B9: in-flight prepareCall 遇停用+事件自动重试返回新窗口且绝不派发已停用 provider；A 取消不误伤未取消的 B', async () => {
+    const sent: string[] = []
+    const listeners = new Map<string, Set<() => void>>()
+    const emit = (event: string): void => {
+      for (const fn of Array.from(listeners.get(event) ?? [])) fn()
+    }
+    const enabledAccounts: Record<string, boolean> = { buddy: true, codearts: true }
+    let releaseHold: (() => void) | undefined
+    let holdBuddyResolve = true
+    const ctx = {
+      logger: { warn: () => {}, error: () => {} },
+      on: (event: string, listener: () => void) => {
+        const set = listeners.get(event) ?? new Set<() => void>()
+        set.add(listener)
+        listeners.set(event, set)
+        return () => { set.delete(listener) }
+      },
+      llm: {
+        listModels: async (provider: string) => (
+          provider === 'buddy'
+            ? [{ id: 'b-1m', name: 'B · x0.1' }]
+            : provider === 'codearts'
+              ? [{ id: 'c-256k', name: 'C · x0.2' }]
+              : []
+        ),
+        resolveModelInfo: async (provider: string, id: string, signal?: AbortSignal) => {
+          if (holdBuddyResolve && provider === 'buddy') {
+            holdBuddyResolve = false
+            await new Promise<void>((resolve, reject) => {
+              releaseHold = resolve
+              signal?.addEventListener('abort', () => {
+                const err = new Error('aborted')
+                err.name = 'AbortError'
+                reject(err)
+              })
+            })
+          }
+          return {
+            provider,
+            id,
+            context: { contextWindow: provider === 'buddy' ? 1_000_000 : 256_000 },
+          }
+        },
+        stream: (o: { provider: string; model: string }) => {
+          sent.push(`${o.provider}/${o.model}`)
+          return (async function* () { yield { type: 'finish', reason: { kind: 'stop' } } })()
+        },
+      },
+    }
+    const pool = {
+      disabledModelsFor: () => new Set<string>(),
+      listAccountsByProvider: (provider: string) => (
+        enabledAccounts[provider] === false
+          ? [{ id: `${provider}-1`, enabled: false }]
+          : [{ id: `${provider}-1`, enabled: true }]
+      ),
+      getAvailableAccount: async (provider: string) => (
+        enabledAccounts[provider] === false
+          ? null
+          : { entry: { id: `${provider}-1` }, credential: { token: 't' } }
+      ),
+    }
+    const adapter = new AutoAdapter(ctx as never, {
+      accountPool: pool as never,
+      now: () => AUTO_NOW,
+      ttlMs: AUTO_CHOICE_TTL_MS,
+    })
+    adapter.expiryOf = async (provider: string) => (
+      enabledAccounts[provider] === false
+        ? -1
+        : provider === 'buddy'
+          ? 100
+          : provider === 'codearts'
+            ? 200
+            : -1
+    )
+
+    const inFlightCall = adapter.prepareCall(AUTO_PROVIDER, AUTO_MODEL)
+    await new Promise((resolve) => setTimeout(resolve, 10))
+    enabledAccounts.buddy = false
+    emit('llm/models-updated')
+    releaseHold?.()
+    const res = await inFlightCall
+    expect(res.model.context?.contextWindow).toBe(256_000)
+    for await (const _ of res.stream({ messages: [userMessage('hi')] } as never)) {}
+    expect(sent).toEqual(['codearts/c-256k'])
+
+    const abortCtrl = new AbortController()
+    const keepCtrl = new AbortController()
+    let b9Calls = 0
+    const b9Ctx = {
+      logger: { warn: () => {}, error: () => {} },
+      llm: {
+        listModels: async (provider: string) => (
+          provider === 'buddy' ? [{ id: 'b-1m', name: 'B · x0.1' }] : []
+        ),
+        resolveModelInfo: async (provider: string, id: string, signal?: AbortSignal) => {
+          b9Calls += 1
+          await new Promise<void>((resolve, reject) => {
+            const timer = setTimeout(resolve, 25)
+            signal?.addEventListener('abort', () => {
+              clearTimeout(timer)
+              const err = new Error('caller A aborted')
+              err.name = 'AbortError'
+              reject(err)
+            })
+          })
+          return { provider, id, context: { contextWindow: 512_000 } }
+        },
+        stream: () => (async function* () { yield { type: 'finish', reason: { kind: 'stop' } } })(),
+      },
+    }
+    const b9Pool = {
+      disabledModelsFor: () => new Set<string>(),
+      getAvailableAccount: async () => ({ entry: { id: 'a1' }, credential: { token: 't' } }),
+    }
+    const b9Adapter = new AutoAdapter(b9Ctx as never, {
+      accountPool: b9Pool as never,
+      now: () => AUTO_NOW,
+      ttlMs: 0,
+    })
+    b9Adapter.expiryOf = async (provider: string) => (provider === 'buddy' ? 100 : -1)
+
+    const pA = b9Adapter.prepareCall(AUTO_PROVIDER, AUTO_MODEL, abortCtrl.signal)
+    const pB = b9Adapter.prepareCall(AUTO_PROVIDER, AUTO_MODEL, keepCtrl.signal)
+    setTimeout(() => abortCtrl.abort(), 5)
+    await expect(pA).rejects.toMatchObject({ name: 'AbortError' })
+    const resB = await pB
+    expect(resB.model.context?.contextWindow).toBe(512_000)
+    expect(b9Calls).toBeLessThanOrEqual(3)
+  })
+
+  it('B5+P1+P2+P6: 事件失效清 cached/cachedInfo/knownExpiry 防 in-flight 旧值回填，停用账号立即失效不派发，dispose 解绑监听', async () => {
+    let now = AUTO_NOW
+    const sent: string[] = []
+    const listeners = new Map<string, Set<() => void>>()
+    const emit = (event: string): void => {
+      for (const fn of Array.from(listeners.get(event) ?? [])) fn()
+    }
+    const windows: Record<string, number> = {
+      'buddy/b-1m': 1_000_000,
+      'codearts/c-256k': 256_000,
+    }
+    const enabledAccounts: Record<string, boolean> = {
+      buddy: true,
+      codearts: true,
+    }
+    let releaseStaleResolve: (() => void) | undefined
+    let holdFirstResolve = false
+    const ctx = {
+      logger: { warn: () => {}, error: () => {} },
+      on: (event: string, listener: () => void) => {
+        const set = listeners.get(event) ?? new Set<() => void>()
+        set.add(listener)
+        listeners.set(event, set)
+        return () => { set.delete(listener) }
+      },
+      llm: {
+        listModels: async (provider: string) => (
+          provider === 'buddy'
+            ? [{ id: 'b-1m', name: 'B · x0.1' }]
+            : provider === 'codearts'
+              ? [{ id: 'c-256k', name: 'C · x0.2' }]
+              : []
+        ),
+        resolveModelInfo: async (provider: string, id: string) => {
+          const captured = windows[`${provider}/${id}`]
+          if (holdFirstResolve && provider === 'buddy') {
+            holdFirstResolve = false
+            await new Promise<void>((resolve) => { releaseStaleResolve = resolve })
+          }
+          return {
+            provider,
+            id,
+            context: { contextWindow: captured },
+          }
+        },
+        stream: (o: { provider: string; model: string }) => {
+          sent.push(`${o.provider}/${o.model}`)
+          return (async function* () { yield { type: 'finish', reason: { kind: 'stop' } } })()
+        },
+      },
+    }
+    const pool = {
+      disabledModelsFor: () => new Set<string>(),
+      listAccountsByProvider: (provider: string) => (
+        enabledAccounts[provider] === false
+          ? [{ id: `${provider}-1`, enabled: false }]
+          : [{ id: `${provider}-1`, enabled: true }]
+      ),
+      getAvailableAccount: async (provider: string) => (
+        enabledAccounts[provider] === false
+          ? null
+          : { entry: { id: `${provider}-1` }, credential: { token: 't' } }
+      ),
+    }
+    const adapter = new AutoAdapter(ctx as never, {
+      accountPool: pool as never,
+      now: () => now,
+      ttlMs: AUTO_CHOICE_TTL_MS,
+    })
+    adapter.expiryOf = async (provider: string) => (
+      enabledAccounts[provider] === false
+        ? -1
+        : provider === 'buddy'
+          ? 100
+          : provider === 'codearts'
+            ? 200
+            : -1
+    )
+
+    const p1 = await adapter.prepareCall(AUTO_PROVIDER, AUTO_MODEL)
+    expect(p1.model.context?.contextWindow).toBe(1_000_000)
+    expect((await adapter.resolveModel()).context?.contextWindow).toBe(1_000_000)
+
+    windows['buddy/b-1m'] = 512_000
+    emit('llm/models-updated')
+    expect((await adapter.resolveModel()).context?.contextWindow).toBe(AUTO_FALLBACK_CONTEXT_WINDOW)
+    const p2 = await adapter.prepareCall(AUTO_PROVIDER, AUTO_MODEL)
+    expect(p2.model.context?.contextWindow).toBe(512_000)
+    expect((await adapter.resolveModel()).context?.contextWindow).toBe(512_000)
+
+    enabledAccounts.buddy = false
+    expect((await adapter.resolveModel()).context?.contextWindow).toBe(AUTO_FALLBACK_CONTEXT_WINDOW)
+    const p3 = await adapter.prepareCall(AUTO_PROVIDER, AUTO_MODEL)
+    expect(p3.model.context?.contextWindow).toBe(256_000)
+    for await (const _ of p3.stream({ messages: [userMessage('hi')] } as never)) {}
+    expect(sent).toEqual(['codearts/c-256k'])
+
+    enabledAccounts.buddy = true
+    windows['buddy/b-1m'] = 1_000_000
+    emit('llm/adapters-updated')
+    holdFirstResolve = true
+    const inFlightPrepare = adapter.prepareCall(AUTO_PROVIDER, AUTO_MODEL)
+    await new Promise((resolve) => setTimeout(resolve, 10))
+    windows['buddy/b-1m'] = 384_000
+    emit('llm/models-updated')
+    releaseStaleResolve?.()
+    await inFlightPrepare
+    const p4 = await adapter.prepareCall(AUTO_PROVIDER, AUTO_MODEL)
+    expect(p4.model.context?.contextWindow).toBe(384_000)
+
+    adapter.dispose()
+    expect(listeners.get('llm/adapters-updated')?.size ?? 0).toBe(0)
+    expect(listeners.get('llm/models-updated')?.size ?? 0).toBe(0)
+  })
+
+  it('观察1+P5: 并发两次各自带独立 signal 的 prepareCall 跨 6 个 provider 复用 single-flight 且全局在途数严格 <= 8', async () => {
+    const providers = ['codearts', 'loomy', 'zcode', 'buddy', 'workbuddy', 'marvis'] as const
+    let inFlight = 0
+    let maxInFlight = 0
+    let totalResolved = 0
+    const ctx = {
+      logger: { warn: () => {}, error: () => {} },
+      llm: {
+        listModels: async (provider: string) => Array.from({ length: 4 }, (_, idx) => ({
+          id: `${provider}-m${idx + 1}`,
+          name: `${provider}-${idx + 1} · x0.${idx + 1}`,
+        })),
+        resolveModelInfo: async (provider: string, id: string) => {
+          inFlight += 1
+          if (inFlight > maxInFlight) maxInFlight = inFlight
+          await new Promise((resolve) => setTimeout(resolve, 5))
+          inFlight -= 1
+          totalResolved += 1
+          return {
+            provider,
+            id,
+            context: { contextWindow: provider === 'marvis' && id === 'marvis-m4' ? 2_000_000 : 128_000 },
+          }
+        },
+        stream: () => (async function* () { yield { type: 'finish', reason: { kind: 'stop' } } })(),
+      },
+    }
+    const pool = {
+      disabledModelsFor: () => new Set<string>(),
+      getAvailableAccount: async (provider: string) => ({ entry: { id: `${provider}-a1` }, credential: { token: 't' } }),
+    }
+    const adapter = new AutoAdapter(ctx as never, {
+      accountPool: pool as never,
+      now: () => AUTO_NOW,
+      ttlMs: AUTO_CHOICE_TTL_MS,
+    })
+    adapter.expiryOf = async (provider: string) => (provider === 'buddy' ? 100 : 500)
+
+    const ctrlA = new AbortController()
+    const ctrlB = new AbortController()
+    const [c1, c2] = await Promise.all([
+      adapter.prepareCall(AUTO_PROVIDER, AUTO_MODEL, ctrlA.signal),
+      adapter.prepareCall(AUTO_PROVIDER, AUTO_MODEL, ctrlB.signal),
+    ])
+    expect(c1.model.context?.contextWindow).toBe(128_000)
+    expect(c2.model.context?.contextWindow).toBe(128_000)
+    expect(maxInFlight).toBeLessThanOrEqual(8)
+    expect(maxInFlight).toBeGreaterThan(1)
+    expect(totalResolved).toBeLessThanOrEqual(26)
+  })
+
+  it('raceWithSignal 在飞取消锁定：ensureChoice 完成后候选 resolveModelInfo 挂起期间 abort 立即以 AbortError 结束，且不传染并发调用 B', async () => {
+    let codeartsStarted = false
+    const sent: string[] = []
+    const ctx = {
+      logger: { warn: () => {}, error: () => {} },
+      llm: {
+        listModels: async (provider: string) => (
+          provider === 'buddy'
+            ? [{ id: 'b-128k', name: 'B · x0.1' }]
+            : provider === 'codearts'
+              ? [{ id: 'c-1m', name: 'C · x0.2' }]
+              : []
+        ),
+        resolveModelInfo: async (provider: string, id: string) => {
+          if (provider === 'codearts') {
+            codeartsStarted = true
+            await new Promise((resolve) => setTimeout(resolve, 150))
+            return { provider, id, context: { contextWindow: 1_000_000 } }
+          }
+          return { provider, id, context: { contextWindow: 128_000 } }
+        },
+        stream: (o: { provider: string; model: string }) => {
+          sent.push(`${o.provider}/${o.model}`)
+          return (async function* () { yield { type: 'finish', reason: { kind: 'stop' } } })()
+        },
+      },
+    }
+    const pool = {
+      disabledModelsFor: () => new Set<string>(),
+      getAvailableAccount: async (provider: string) => ({ entry: { id: `${provider}-a1` }, credential: { token: 't' } }),
+    }
+    const adapter = new AutoAdapter(ctx as never, {
+      accountPool: pool as never,
+      now: () => AUTO_NOW,
+      ttlMs: AUTO_CHOICE_TTL_MS,
+    })
+    adapter.expiryOf = async (provider: string) => (
+      provider === 'buddy' ? 100 : provider === 'codearts' ? 200 : -1
+    )
+
+    const ctrlA = new AbortController()
+    const startedAt = Date.now()
+    const pA = adapter.prepareCall(AUTO_PROVIDER, AUTO_MODEL, ctrlA.signal)
+    const pB = adapter.prepareCall(AUTO_PROVIDER, AUTO_MODEL)
+    setTimeout(() => ctrlA.abort(), 20)
+    await expect(pA).rejects.toMatchObject({ name: 'AbortError' })
+    const abortElapsed = Date.now() - startedAt
+    expect(codeartsStarted).toBe(true)
+    expect(abortElapsed).toBeLessThan(120)
+
+    const resB = await pB
+    for await (const _ of resB.stream({ messages: [userMessage('x'.repeat(600_000))] } as never)) {}
+    expect(sent).toEqual(['codearts/c-1m'])
+  })
+
+  it('stream() 派发前 liveTargets 过滤：prepareCall 后停用 buddy 则绝不派发已停用 provider', async () => {
+    const enabledAccounts: Record<string, boolean> = { buddy: true, codearts: true }
+    const { adapter, sent } = makeContextWorld({
+      catalogs: {
+        buddy: [{ id: 'b-1m', name: 'B · x0.1' }],
+        codearts: [{ id: 'c-256k', name: 'C · x0.2' }],
+      },
+      windows: {
+        'buddy/b-1m': 1_000_000,
+        'codearts/c-256k': 256_000,
+      },
+      expiries: { buddy: 100, codearts: 200 },
+      enabledAccounts,
+      ttlMs: AUTO_CHOICE_TTL_MS,
+    })
+
+    const call = await adapter.prepareCall(AUTO_PROVIDER, AUTO_MODEL)
+    enabledAccounts.buddy = false
+    for await (const _ of call.stream({ messages: [userMessage('hi')] } as never)) {}
+    expect(sent).toEqual(['codearts/c-256k'])
+  })
+
+  it('观察3: catch 路径无法改道重抛前先 flush 已缓冲的 pendingHeadChunks', async () => {
+    const { adapter } = makeContextWorld({
+      catalogs: { buddy: [{ id: 'only-1m', name: 'Only · x0.1' }] },
+      windows: { 'buddy/only-1m': 1_000_000 },
+      expiries: { buddy: 100 },
+      stream: () => (async function* () {
+        yield { type: 'usage' }
+        yield { type: 'block-start', index: 0, blockType: 'text' } as never
+        throw new LlmError('overflow with no fallback', 'CONTEXT_WINDOW_EXCEEDED')
+      })(),
+    })
+
+    const call = await adapter.prepareCall(AUTO_PROVIDER, AUTO_MODEL)
+    const yielded: string[] = []
+    let caught: Error | undefined
+    try {
+      for await (const chunk of call.stream({ messages: [userMessage('x'.repeat(200_000))] } as never)) {
+        yielded.push(chunk.type)
+      }
+    } catch (error) {
+      caught = error as Error
+    }
+    expect(caught?.message).toContain('overflow with no fallback')
+    expect(yielded).toEqual(['usage', 'block-start'])
   })
 })

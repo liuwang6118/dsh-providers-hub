@@ -397,13 +397,9 @@ export const PROVIDER_REGISTRY: readonly ProviderDescriptor[] = Object.freeze([
     displayName: 'Loomy (讯飞)',
     logoClass: 'loomy',
     credits: { balance: true, dailyCheckin: true, onboardingTasks: true },
-    // ⚠️ **2026-12-17 修正**：原注释称「Loomy 不返回限流错误」——该前提早已不成立。
-    //    Loomy 的请求级换号 + 冷却（`loomy-adapter.ts` 的 `updateModelRateLimit` 写点）
-    //    会写入 `modelRateLimits`（429 → 5 分钟、quota → 当日 24:00），选号层也会据此
-    //    拦截并报「可用账号均在限流中」。`rateLimit: false` 会让「重测 / 重置」按钮
-    //    不渲染 ⇒ 标记写进池却没有任何 UI 能清掉。现恢复 `rateLimit: true`
-    //    （`probeById.loomy` 已登记探测适配器，按钮可用）。
-    rateLimit: true,
+    // ⚠️ Loomy **不返回限流错误**：今日赠送额度用完后，服务端继续扣永久积分且
+    //    照常返回（静默降级）⇒「重测 / 重置」对它毫无意义（重测还会白烧积分）。
+    rateLimit: false,
     permanentLock: true,
     // ⚠️ 不在 usesExpiryWindow：它**没有窗口概念**，服务端直接给两个命名池。
     settingsNamespace: 'llm-loomy',
@@ -1393,6 +1389,29 @@ export const PROVIDER_REGISTRY: readonly ProviderDescriptor[] = Object.freeze([
     credits: { balance: true, dailyCheckin: true },
     creditPackages: true,
     rateLimit: true,
+    channel: true,
+  },
+  {
+    // TeleAgent（天翼 AI / 星辰超级智能体，2026-12 接入）。
+    //
+    // ## 能力登记的依据（本机真实账号 + 旧连接器 1.2.6 协议）
+    // · `balance: true`：`GET /user/portal/companyStore/userCenter` 实测
+    //   `data.current_points_balance`（字符串小数）与 `plan_display_name`。
+    // · `dailyCheckin: true`：`GET /user/portal/companyStore/v2/checkDayTask`
+    //   读数 + `GET .../checkTask?type=daily_login` 领取，实测今日已领 100 分。
+    // · 省略 `creditPackages`：上游只下发单一积分总数，没有逐包到期批次。
+    // · `rateLimit: false`：请求级换号**不写** `modelRateLimits`（只在内存内
+    //   换下一个槽重试，没有冷却标记）⇒ 不挂 probe，也不显示限流按钮。
+    // · 省略 `autoCheckinExcluded`：纳入 Jet Hub 自动签到（每日 100 积分）。
+    // · 省略 `settingsNamespace`：新渠道不进老契约 20 家清单。
+    // · 省略 `usesExpiryWindow` / `permanentLock` / `accountTest`：无到期窗口，
+    //   探活要真发一次推理（消耗额度），故不提供。
+    id: 'teleagent',
+    label: 'TeleAgent (天翼 AI)',
+    displayName: 'TeleAgent (天翼 AI)',
+    logoClass: 'teleagent',
+    credits: { balance: true, dailyCheckin: true },
+    rateLimit: false,
     channel: true,
   },
   {

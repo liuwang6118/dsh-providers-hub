@@ -84,6 +84,26 @@ interface ToolState {
    * **增量拼接**的，补一帧完整值会变成 `{...{...}` 拼接错乱。
    */
   sentArguments: string
+  /**
+   * **含 `function.name` 的首帧是否已经发给客户端**（流式专用）。
+   *
+   * 不能用 `sentArguments.length === 0` 代替：上游先发工具名、参数在后续帧才到
+   * （首帧 `argumentsDelta: ''`）时，首帧已发出 `name`，而 `sentArguments` 仍是 `''`，
+   * 第二帧再按 `sentArguments` 判首帧就会把 `id`/`name` 重发一次，客户端拼成 `ReadRead`（GitHub #201）。
+   *
+   * 只在**真正发出含 `name` 的帧**时置 `true`：被名字闸门抑制的空名 delta 不置位。
+   */
+  nameSent: boolean
+  /**
+   * **`id` 是否已经发出过一个非空值**（流式专用；GitHub #349 双审 P2，2026-12-30）。
+   *
+   * 首帧 `name` 已可用但 `id` 是空串（`codely-adapter` 的累加器允许 id 后到）、后续帧才带
+   * 非空 id 时：按 `nameSent` 判首帧后，后续帧不再带 id ⇒ 客户端 `id` 永远停在 `''`（旧实现会重发、
+   * 覆盖 fill 上 id —— 所以这是本修法带来的边角回归）。
+   * ⇒ 单独记 `idSent`：首帧照旧带 `id`（哪怕空串），**之后若第一次出现非空 id 再补发一次**
+   * （之前客户端收到的是空串，`+=`/覆盖两种语义都不会被拼坏）；一旦发了非空 id 就不再重复。
+   */
+  idSent: boolean
 }
 
 interface Accumulated {
@@ -226,6 +246,8 @@ function consumeChunk(state: Accumulated, chunk: StreamChunk): Record<string, un
           id: String(chunk.id),
           arguments: '',
           sentArguments: '',
+          nameSent: false,
+          idSent: false,
           closed: false,
         }
         state.tools.set(chunk.index, tool)
@@ -292,10 +314,18 @@ function consumeChunk(state: Accumulated, chunk: StreamChunk): Record<string, un
        * 后续增量帧只应带 `index` + `function.arguments`（官方 SDK 的
        * `ChoiceDeltaToolCall.id` 本就是 Optional）。
        */
-      const isFirstFrame = tool.sentArguments.length === 0
+      // 名字是否已发与参数是否为空解耦：首帧空参数同样已经把 name 发出去了（GitHub #201）。
+      const isFirstFrame = !tool.nameSent
+      /**
+       * ⚠️ **首帧 id 是空串、id 后到**（双审 P2）：首帧照旧带 `id`（空串）；之后**第一次**出现非空
+       * `id` 时补发一次（`idSent` 防重复）。不这么做客户端 id 永远空着（旧实现靠重发顺带填上）。
+       */
+      const lateId = !isFirstFrame && !tool.idSent && tool.id.length > 0
       // 首帧把**已累积**的参数一次带出（此前一帧都没发过）；之后发增量。
       const payload = isFirstFrame ? tool.arguments : chunk.argumentsDelta
       tool.sentArguments += payload
+      tool.nameSent = true
+      if (lateId || (isFirstFrame && tool.id.length > 0)) tool.idSent = true
       return {
         delta: {
           tool_calls: [{
@@ -303,7 +333,8 @@ function consumeChunk(state: Accumulated, chunk: StreamChunk): Record<string, un
             index: tool.openAiIndex,
             // ⚠️ `id` / `type` / `function.name` **只在首帧出现**；
             //    后续帧重复下发会被客户端 `+=` 拼成重复工具名（#226 / #201）。
-            ...isFirstFrame ? { id: tool.id, type: 'function' } : {},
+            //    唯一例外：首帧 id 为空串而后到（lateId）—— 此时只补 `id`，不带 type/name。
+            ...isFirstFrame ? { id: tool.id, type: 'function' } : lateId ? { id: tool.id } : {},
             function: isFirstFrame
               ? { name: tool.name, arguments: payload }
               : { arguments: payload },
@@ -405,6 +436,9 @@ function consumeChunk(state: Accumulated, chunk: StreamChunk): Record<string, un
           id: String(block.id),
           arguments: block.arguments,
           sentArguments: authoritative,
+          // 下方即发出含 name 的完整首帧（若名字不可用则一帧不发且 closed 阻止后续 delta）。
+          nameSent: true,
+          idSent: true,
           argumentsOverride: block.arguments,
           closed: true,
         }
@@ -484,14 +518,22 @@ function consumeChunk(state: Accumulated, chunk: StreamChunk): Record<string, un
         const authoritative = isTruncatedArguments(block.arguments)
           ? block.arguments
           : normalizeToolArguments(block.arguments)
+        // `sentArguments.length === 0` 只回答「要不要补参数」（issue #134）；
+        // 帧里是否带 `id`/`type`/`function.name` 由 `nameSent` 回答：首帧空串已发过名字时只补参数（GitHub #201）。
+        const isFirstFrame = !tool.nameSent
+        // 同 delta 分支：首帧 id 为空串而后到（lateId）时只补一次 `id`（双审 P2）。
+        const lateId = !isFirstFrame && !tool.idSent && tool.id.length > 0
         tool.sentArguments = authoritative
+        tool.nameSent = true
+        if (lateId || (isFirstFrame && tool.id.length > 0)) tool.idSent = true
         return {
           delta: {
             tool_calls: [{
               index: tool.openAiIndex,
-              id: tool.id,
-              type: 'function',
-              function: { name: tool.name, arguments: authoritative },
+              ...isFirstFrame ? { id: tool.id, type: 'function' } : lateId ? { id: tool.id } : {},
+              function: isFirstFrame
+                ? { name: tool.name, arguments: authoritative }
+                : { arguments: authoritative },
             }],
           },
         }

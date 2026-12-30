@@ -326,10 +326,7 @@ describe('模型限流按钮门控（重测 / 重置）', () => {
     //   字段语义** ⇒ 必然一起为 false（漏登记会让本条理由失真）。
     // - gemini / officeace：限流由服务端配额管理，本地标记清掉 / 重测通过
     //   都恢复不了配额；
-    // - ⚠️ 2026-12-17 修正：**loomy 已退出本表**。原注释「根本不返回限流错误」
-    //   的前提早已不成立 —— 它会返回 429/503、适配器会写 `modelRateLimits`
-    //   （`loomy-adapter.ts` 的 `updateModelRateLimit` 写点），选号层也会据此拦截。
-    //   登记 `rateLimit: false` 导致「标记写进池却没有任何按钮能清掉」，现恢复 true。
+    // - loomy：根本不返回限流错误。
     //
     // ⚠️ 2026-10-20：本条期望值曾在合并 remote master 时被写成
     //    `['accio', …]`（上游口径），与本 fork 的注册表不一致：accio 已于
@@ -346,8 +343,9 @@ describe('模型限流按钮门控（重测 / 重置）', () => {
     //   「重测 / 重置」两个按钮**语义上真的管辖得到**（registry 恢复默认 true，
     //   且已登记 `probeById.deveco`）。`UserSessionLimitExceeded`（新会话闸）
     //   仍然不写、不换号。
-    //   ⚠️ loomy 同样不在本表：本 fork 2026-12-17 起已恢复 `rateLimit: true`（见上文）。
-    expect(disabled).toEqual(['astudio', 'autoclaw', 'autoclawintl', 'doubao', 'gemini', 'magicrew', 'magicrewintl', 'officeace'])
+    // - teleagent（2026-12）：请求级失败只在内存内换下一个账号，不写限流标记、
+    //   不在 probeById 里 ⇒ 「重测 / 重置」按钮恒为惰性（registry `rateLimit: false`）。
+    expect(disabled).toEqual(['astudio', 'autoclaw', 'autoclawintl', 'doubao', 'gemini', 'loomy', 'magicrew', 'magicrewintl', 'officeace', 'teleagent'])
   })
 
   it('★ 「产品取舍」那一类也必须被点名（不得悄悄混进「管辖不到」里）', () => {

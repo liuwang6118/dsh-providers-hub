@@ -81,8 +81,7 @@ import {
   daysUntilExpiry,
   formatExpiryHint,
   exclusivePoolRemainingOf,
-  isExclusivePool,
-} from './credit-expiry.js';
+  isExclusivePool, cycleRefreshNote } from './credit-expiry.js';
 import {
   allModelsDisabled,
   disablingLeavesNoEnabledAccount,
@@ -102,6 +101,8 @@ import {
 import { MarvisLoginModal } from './marvis-login-modal.js';
 // 豆包登录弹窗（本 fork，2026-11-26）：只支持粘贴浏览器 Cookie 导入，不再扫码。
 import { DoubaoCookieModal } from './doubao-cookie-modal.js';
+// TeleAgent（天翼 AI，2026-12）：导入本机旧连接器登录 / 粘贴 token 弹窗。
+import { TeleagentTokenModal } from './teleagent-token-modal.js';
 import { TodayCookieModal } from './today-cookie-modal.js';
 import {
   copyToClipboard,
@@ -205,11 +206,13 @@ import {
   HISTORY_RANGES,
   ledgerSubtitle,
   ledgerEntryModelText,
+  ledgerProviderLabel,
   rangeDaysOf,
   tokenSummaryText,
   tokenSummaryTooltip,
   todayDayKey,
   totalTokensOf,
+  virtualLedgerProviderNote,
 } from './token-ledger-panel.js';
 // ⚠️ `formatTokenCount` 用 jet-hub.js 自己的本地实现（有界渲染，见其注释）；
 // 面板模块的同名导出只供趋势图 tooltip 等**弹窗内部**使用，不在这里导入 ——
@@ -1457,6 +1460,13 @@ function formatPackageLine(pkg, windowDays, now, imminentDays) {
      * `Math.ceil(left)`、label 为空时同样省略括号），且自动继承那边的修复。
      */
     parts.push(formatExpiryHint(pkg, windowDays, now, imminentDays));
+    /**
+     * ⚠️ **月套餐的周期刷新日必须单独补一句**（GitHub #340）：上面那句的 N 天来自
+     * `DeductionEndTime`（扣费截止，常在 ~8 年后），**不是**月周期结束 ⇒ 不加这句，
+     * 用户完全看不出「本周期什么时候刷新」。判定口径不变（仍按 `DeductionEndTime` 分档）。
+     */
+    const cycle = cycleRefreshNote(pkg, now);
+    if (cycle) parts.push(cycle);
   } else if (pkg.cycleEndTime) parts.push(`本周期至 ${pkg.cycleEndTime}`);
   else if (typeof pkg.expiryNote === 'string' && pkg.expiryNote !== '') parts.push(pkg.expiryNote);
   return parts.join(' · ');
@@ -4223,15 +4233,22 @@ function TokenLedgerPanel({ rpcCall, onClose, chrome = 'modal' }) {
           perfCell(channelRow.totals),
           React.createElement('span', { className: 'dim-jh-ledgerCardSum', title: tokenSummaryTooltip(channelRow.totals) },
             tokenSummaryText(channelRow.totals))),
-        channelRow.providers.map((providerRow) => React.createElement('div', {
-          key: providerRow.provider, className: 'dim-jh-ledgerProvider',
-        },
-          React.createElement('div', { className: 'dim-jh-ledgerProviderHead' },
-            React.createElement('span', { className: 'dim-jh-ledgerProviderName' }, providerRow.provider),
-            perfCell(providerRow.totals),
-            React.createElement('span', { className: 'dim-jh-ledgerProviderSum', title: tokenSummaryTooltip(providerRow.totals) },
-              tokenSummaryText(providerRow.totals))),
-          renderProviderBody(providerRow))))));
+        channelRow.providers.map((providerRow) => {
+          const virtualNote = virtualLedgerProviderNote(providerRow.provider);
+          return React.createElement('div', {
+            key: providerRow.provider, className: 'dim-jh-ledgerProvider',
+          },
+            React.createElement('div', { className: 'dim-jh-ledgerProviderHead' },
+              React.createElement('span', { className: 'dim-jh-ledgerProviderName', title: providerRow.provider }, ledgerProviderLabel(providerRow.provider, providerLabel)),
+              virtualNote ? React.createElement('span', {
+                className: 'dim-jh-ledgerPerf',
+                title: virtualNote.title,
+              }, virtualNote.label) : null,
+              perfCell(providerRow.totals),
+              React.createElement('span', { className: 'dim-jh-ledgerProviderSum', title: tokenSummaryTooltip(providerRow.totals) },
+                tokenSummaryText(providerRow.totals))),
+            renderProviderBody(providerRow));
+        }))));
   };
 
   const entries = Array.isArray(snapshot?.entries) ? snapshot.entries : [];
@@ -4270,7 +4287,8 @@ function TokenLedgerPanel({ rpcCall, onClose, chrome = 'modal' }) {
         const model = ledgerEntryModelText(entry).toLowerCase();
         const accountId = String(entry.accountId ?? '').toLowerCase();
         const accountName = String(accountLabel(entry.accountId, accountNames)).toLowerCase();
-        if (!model.includes(query) && !accountId.includes(query) && !accountName.includes(query)) return false;
+        const providerName = ledgerProviderLabel(entry.provider, providerLabel).toLowerCase();
+        if (!model.includes(query) && !accountId.includes(query) && !accountName.includes(query) && !providerName.includes(query)) return false;
       }
       return true;
     });
@@ -4324,9 +4342,9 @@ function TokenLedgerPanel({ rpcCall, onClose, chrome = 'modal' }) {
         className: 'dim-jh-input dim-jh-ledgerSearch', type: 'search', value: entryQuery,
         // ⚠️ 文案要如实说「两个都能筛」：只说「筛选模型」时用户不会去试账号名
         // （用户 2026-11-12 要求把这里做成「模型或帐号」）。
-        placeholder: '筛选模型 / 帐号',
-        'aria-label': '按模型或账号筛选请求',
-        title: '匹配模型名（含 provider 前缀）、账号显示名与账号 id；不区分大小写',
+        placeholder: '筛选模型 / 帐号 / 渠道',
+        'aria-label': '按模型、账号或渠道显示名筛选请求',
+        title: '匹配模型名（含 provider 前缀）、账号显示名与账号 id、渠道显示名（如 CodeBuddy / 国际版）；不区分大小写',
         onChange: (event) => setEntryQuery(event.target.value),
       }),
       React.createElement('select', {
@@ -4579,26 +4597,24 @@ function TokenLedgerPanel({ rpcCall, onClose, chrome = 'modal' }) {
       //    账号行的色块样式，界面上看起来「provider 变成了账号」（用户 2026-11-11 报障）。
       //    实时汇总卡那边一直是对的，只有历史日树写错了 —— 两处各写一份类名正是
       //    这次分叉的来源，改样式时**两边一起核对**。
-      channelRow.providers.map((providerRow) => React.createElement('div', {
-        key: providerRow.provider, className: 'dim-jh-ledgerProvider',
-      },
-        React.createElement('div', { className: 'dim-jh-ledgerProviderHead' },
-          React.createElement('span', { className: 'dim-jh-ledgerProviderName' }, providerRow.provider),
-          perfCell(providerRow.totals),
-          React.createElement('span', { className: 'dim-jh-ledgerProviderSum', title: tokenSummaryTooltip(providerRow.totals) },
-            tokenSummaryText(providerRow.totals))),
-        // ⚠️ 与实时汇总卡**同一条判据**：账号层一律渲染（单账号也分层），0 个账号
-        //    给空数组。历史日树原先还是「>1 才分层」，与改后的实时卡分叉 —— 同一天
-        //    的数据在两处显示不同的层级，用户会以为其中一份算错了。
-        // ⚠️ 也**不再**按账号数缩进/挂 `data-single`：样式统一，层级靠账号行色块表达
-        //    （用户 2026-11-11 决策「单账号与多账号完全一样」）。历史树原先那条
-        //    内联 `padding` 会把同一套色块挤歪，故一并删掉。
-        // ⚠️⚠️ 账号行**必须复用 `renderAccountRow`**，不许在这里再写一份：
-        //    单模型合并（账号 → 模型）的判据只有一处实现才可能两处同时正确。
-        //    历史日树曾经因为「各写一份」漏掉过 `>1 → >0` 与 provider 类名两次修正。
-        (providerRow.accounts ?? []).length > 0
-          ? (providerRow.accounts ?? []).map((accountRow) => renderAccountRow(accountRow, ''))
-          : [])))));
+      channelRow.providers.map((providerRow) => {
+        const virtualNote = virtualLedgerProviderNote(providerRow.provider);
+        return React.createElement('div', {
+          key: providerRow.provider, className: 'dim-jh-ledgerProvider',
+        },
+          React.createElement('div', { className: 'dim-jh-ledgerProviderHead' },
+            React.createElement('span', { className: 'dim-jh-ledgerProviderName', title: providerRow.provider }, ledgerProviderLabel(providerRow.provider, providerLabel)),
+            virtualNote ? React.createElement('span', {
+              className: 'dim-jh-ledgerPerf',
+              title: virtualNote.title,
+            }, virtualNote.label) : null,
+            perfCell(providerRow.totals),
+            React.createElement('span', { className: 'dim-jh-ledgerProviderSum', title: tokenSummaryTooltip(providerRow.totals) },
+              tokenSummaryText(providerRow.totals))),
+          (providerRow.accounts ?? []).length > 0
+            ? (providerRow.accounts ?? []).map((accountRow) => renderAccountRow(accountRow, ''))
+            : []);
+      }))));
 
   /**
    * ── 内嵌外壳（`chrome === 'pane'`）：给「宿主已经是容器」的地方用（右侧栏标签页）──
@@ -5231,6 +5247,10 @@ function ProviderPanel({
    *    的语法（`provider` 字段 + 逐分支配对）多出第三种语义。
    */
   const [doubaoCookie, setDoubaoCookie] = React.useState(null);
+  // TeleAgent（天翼 AI，2026-12）：登录弹窗状态，与豆包同款——独立于
+  // `credentialModal`（那条状态机是「选登录方式 / 粘贴凭据」的，本家只有
+  // 「导入本机旧登录 / 粘贴 token」两条无选项的路）。
+  const [teleagentModal, setTeleagentModal] = React.useState(null);
   const [todayModal, setTodayModal] = React.useState(null);
   // 正在进行的限流操作：null | 'one' | 'all'。用于禁用按钮并显示进度。
   const [probeBusy, setProbeBusy] = React.useState(null);
@@ -7102,6 +7122,17 @@ function ProviderPanel({
       setDoubaoCookie({ importing: false, importError: '' });
       return;
     }
+    /**
+     * ⚠️ TeleAgent（天翼 AI，2026-12）：登录只有两条路 —— 导入本机旧连接器
+     * `TELEAGENT_ACCESS_TOKEN`，或粘贴 token / deeplink / 旧凭据 JSON。
+     * 与豆包同款：**刻意不调 `account.create` 占位**，真正的建号在导入 / 提交
+     * 处理器里发（`mode: 'import-existing'` / `'token'`）；用户只是打开弹窗
+     * 看一眼就关掉时，池里不会多出幽灵卡。
+     */
+    if (provider === 'teleagent') {
+      setTeleagentModal({ importing: false, importError: '' });
+      return;
+    }
     if (provider === 'today') {
       setTodayModal({ provider: 'today', error: '' });
       return;
@@ -7753,6 +7784,45 @@ function ProviderPanel({
     }
   };
 
+
+  /**
+   * TeleAgent（天翼 AI，2026-12）：登录两条入口共用同一段收尾。
+   *
+   * ⚠️ 成功后必须把弹窗整块收掉（`setTeleagentModal(null)`）：宿主已按
+   * `account_id` 判重并落库，弹窗留着会让用户以为还没完成。
+   * ⚠️ 失败只写 `importError`、**保留 textarea 内容**：粘贴的 token / 链接很长，
+   * 清空了用户得重新抓一遍。
+   */
+  const finishTeleagentLogin = async (payload, successText) => {
+    setTeleagentModal((prev) => (prev ? { ...prev, importing: true, importError: '' } : prev));
+    try {
+      await rpcCall('account.create', payload);
+      if (!mounted.current) return;
+      setTeleagentModal(null);
+      await loadAccounts();
+      setProbeNotice({ tone: 'ok', text: successText, details: [] });
+    } catch (caught) {
+      if (!mounted.current) return;
+      const message = caught && caught.message ? caught.message : 'TeleAgent 登录失败';
+      setTeleagentModal((prev) => (prev ? { ...prev, importing: false, importError: message } : prev));
+    }
+  };
+
+  const importTeleagentExisting = async () => {
+    await finishTeleagentLogin(
+      { provider: 'teleagent', mode: 'import-existing' },
+      '已导入本机 TeleAgent 登录；余额、对话与每日签到已接入 Jet Hub。',
+    );
+  };
+
+  const submitTeleagentToken = async (tokenText) => {
+    const text = String(tokenText == null ? '' : tokenText).trim();
+    if (text === '') return;
+    await finishTeleagentLogin(
+      { provider: 'teleagent', mode: 'token', token: text },
+      'TeleAgent 登录已保存；余额、对话与每日签到已接入 Jet Hub。',
+    );
+  };
 
   const toggleAccount = async (accountId, enabled) => {
     try {
@@ -8443,9 +8513,11 @@ function ProviderPanel({
               // 毫秒级的每日签到。用户点之前不知道要等几分钟。
               : (supportsGrowthTasks ? '一键领取积分 + 成长任务' : '一键领取积分'))
           : null,
-        // 「重测 / 重置」只对**会返回限流错误**的 provider 有意义（由 supportsRateLimit 门控）。
-        // ⚠️ 2026-12-17 修正：Loomy 已恢复渲染这两个按钮 —— 它会返回 429/503 并写
-        // `modelRateLimits`，原「不会限流」的前提已不成立（registry 已改回 rateLimit: true）。
+        // 「重测 / 重置」只对**会返回限流错误**的 provider 有意义。
+        // ⚠️ Loomy 不会限流（积分耗尽时静默降级为扣永久积分），故对它
+        // 隐藏这两个按钮 —— 重测永远测不出限流、重置也没有标记可清，
+        // 而重测还会白烧积分（用户报障：「这个 provider 好像没发现模型限流，
+        // 把重置所有按钮删掉」）。
         supportsRateLimit(provider)
           ? React.createElement('button', {
               className: 'dim-jh-btn',
@@ -9558,6 +9630,15 @@ function ProviderPanel({
       importError: doubaoCookie.importError || '',
       onImportCookie: (text) => void importDoubaoCookie(text),
       onClose: () => setDoubaoCookie(null),
+    }) : null,
+    // TeleAgent（天翼 AI，2026-12）：与豆包同款独立弹窗；组件必须走
+    // `React.createElement`（直接调用会把 hook 算进 ProviderPanel）。
+    teleagentModal ? React.createElement(TeleagentTokenModal, {
+      busy: !!teleagentModal.importing,
+      importError: teleagentModal.importError || '',
+      onImportExisting: () => void importTeleagentExisting(),
+      onSubmitToken: (text) => void submitTeleagentToken(text),
+      onClose: () => { if (!teleagentModal.importing) setTeleagentModal(null); },
     }) : null,
     todayModal ? React.createElement(TodayCookieModal, {
       provider: todayModal.provider,
@@ -11811,6 +11892,9 @@ function GatewayPanel({ status, busy, notice, onToggle, onToggleAllowLan, onRelo
 //    `WIRED_EXPIRY_PROVIDERS` 集合相等（有 spec 守着）。
 // ⚠️ AgnesCode 两站（2026-11-19）：`agnescodeExpiry` 同走共享 `fetchBalanceWithCache`
 //    ⇒ 同改。漏了它的症状：只登了 AgnesCode 的用户看到「请先在……登录账号」这句错话。
+// ⚠️ TeleAgent（天翼 AI，2026-12）：已接入临期折算（有余额即 NEVER）⇒ 必须与
+// WIRED_EXPIRY_PROVIDERS 同步，否则空态文案会漏掉它（aggregate-panel-logic 守卫）。
+// ⚠️ 注释必须写在常量外：守卫用正则抽取 `[...]` 内的字面量并按逗号切分。
 const AGG_WIRED_CHANNEL_IDS = [
   'buddy', 'workbuddy', 'loomy', 'codearts', 'zcode', 'lobsterai', 'trae',
   'accio', 'officeace', 'modelscope', 'autoclaw', 'autoclawintl',
@@ -11823,6 +11907,7 @@ const AGG_WIRED_CHANNEL_IDS = [
   'doubao',
   'raccoon', 'deveco',
   'qwenwork', 'qwenworkintl',
+  'teleagent',
 ];
 
 /**
