@@ -14,12 +14,20 @@
  * | `/user/portal/companyStore/v2/checkDayTask` | GET | 签到状态 `daily_task` |
  * | `/user/portal/companyStore/checkTask?type=daily_login` | GET | 领取每日签到积分 |
  * | `/api/v1/chat/completions` | POST | 对话（SSE，需 v1 签名） |
+ * | `/api/v1/model-options?language=zh-CN` | GET | 网页端模型目录（需网页端请求头，适配器暂未接入） |
  *
  * ## 模型目录
  *
- * 网关**没有**模型列表端点（旧连接器实测），客户端内置三档：
- * `chat-nano`（轻量）/ `chat-lite`（智能）/ `chat-pro`（旗舰）。
- * 三档共用 100K 上下文、16384 最大输出，仅文本 + 工具调用，无思考档位。
+ * 旧连接器内置三档，但网页版实际通过 `GET /api/v1/model-options?language=zh-CN`
+ * 读取动态目录（使用 `X-Timestamp` / `X-Nonce` / `X-SuperAgent-Device-Id` /
+ * `X-Token` 等网页端请求头，与业务接口不同）。本适配器暂未接入该端点，
+ * 固定使用 2026-12-31 的网页目录快照：预置 `chat-pro`（智能）/
+ * `chat-flagship`（旗舰）/ `chat-flash`（极速），尝鲜 `xing4.1-preview` /
+ * `qwen4-max` / `kimi-k3.1-pro-a` / `deepseek-v4.1-flash-1214-53zmyk`。
+ *
+ * 网页快照中部分尝鲜款声明支持图片，但适配器目前仍只支持文本与工具调用，
+ * 因此目录统一声明 `['text']`，图片输入明确拒绝。预置三档网页未返回
+ * 上下文与最大输出，沿用旧连接器的 100K / 16384 兜底值。
  *
  * @module teleagent-product
  */
@@ -93,15 +101,20 @@ export interface TeleagentModel {
 }
 
 /**
- * 三档模型（与官方桌面端 seed 表一致）。
+ * 网页版当前模型清单（2026-12-31 快照）。
  *
- * ⚠️ 不要写 DeepSeek / Qwen 风格的 id：网关只认 `chat-*` 三档，
- * 传别的 id 会 400（旧连接器实测并记录）。
+ * 来源：`GET https://agent.teleai.com.cn/superCowork/sapi/api/v1/model-options?language=zh-CN`。
+ * 尝鲜款的上下文与输出上限取自响应的 `context_limit`；预置三档未返回，
+ * 沿用旧连接器的 100K / 16384 兜底值，不能当作本次网页接口返回的事实。
  */
 export const TELEAGENT_MODELS: readonly TeleagentModel[] = Object.freeze([
-  { id: 'chat-nano', name: '轻量', contextWindow: 100_000, maxTokens: 16_384 },
-  { id: 'chat-lite', name: '智能', contextWindow: 100_000, maxTokens: 16_384 },
-  { id: 'chat-pro', name: '旗舰', contextWindow: 100_000, maxTokens: 16_384 },
+  { id: 'chat-pro', name: '智能', contextWindow: 100_000, maxTokens: 16_384 },
+  { id: 'chat-flagship', name: '旗舰', contextWindow: 100_000, maxTokens: 16_384 },
+  { id: 'chat-flash', name: '极速', contextWindow: 100_000, maxTokens: 16_384 },
+  { id: 'xing4.1-preview', name: 'Xing4.1-Preview', contextWindow: 1_024_000, maxTokens: 128_000 },
+  { id: 'qwen4-max', name: 'Qwen4-Max', contextWindow: 1_000_000, maxTokens: 65_536 },
+  { id: 'kimi-k3.1-pro-a', name: 'Kimi K3.1 Pro', contextWindow: 1_000_000, maxTokens: 65_536 },
+  { id: 'deepseek-v4.1-flash-1214-53zmyk', name: 'DeepSeek V4.1 Flash 1214', contextWindow: 1_000_000, maxTokens: 65_536 },
 ])
 
 /** 按 id 查模型（未知 id 返回 undefined）。 */

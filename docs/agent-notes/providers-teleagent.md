@@ -4,7 +4,7 @@
 > `product.js` / `sign.js` / `callback.js` / `service.js` / `adapter.js`，并在本机
 > 用真实账号对业务接口做了只读复核（user_info / 余额 / 签到状态）。实现位于：
 >
-> - `src/teleagent-product.ts` — 产品常量、静态三档模型
+> - `src/teleagent-product.ts` — 产品常量、静态模型清单
 > - `src/teleagent-sign.ts` — v1 两轮 HMAC-SHA256 签名与请求头
 > - `src/teleagent.ts` — 凭据解析、粘贴输入解析、业务接口与 user_info
 > - `src/teleagent-credits.ts` — 余额、签到状态、领取
@@ -16,7 +16,7 @@
 | 能力 | 状态 | 说明 |
 |---|---|---|
 | 登录 / 导入 | ✅ | 导入本机旧连接器 `TELEAGENT_ACCESS_TOKEN`，或粘贴 token / `teleai-cowork://auth?token=…` / 旧凭据 JSON |
-| 模型对话 | ✅ | 静态三档 `chat-nano`（轻量）/ `chat-lite`（智能）/ `chat-pro`（旗舰），共享 100K 上下文、16384 输出 |
+| 模型对话 | ✅ | 静态清单：预置 `chat-pro`（智能）/ `chat-flagship`（旗舰）/ `chat-flash`（极速），尝鲜 `xing4.1-preview` / `qwen4-max` / `kimi-k3.1-pro-a` / `deepseek-v4.1-flash-1214-53zmyk`（2026-12-31 网页快照） |
 | 工具调用 | ✅ | OpenAI Chat Completions `tools`（`type:'function'`）原样透传 |
 | 图片输入 | ❌ | 模型仅文本 + 工具；适配器检测到图片直接抛 `UNSUPPORTED_CONTENT`，**不静默丢弃** |
 | 思考档位 | ❌ | 三档均无 reasoning；`PROVIDERS_WITHOUT_REASONING` 已登记 `teleagent` |
@@ -39,8 +39,10 @@
 | `/user/portal/companyStore/v2/checkDayTask` | GET | 签到面板：`data.daily_task.{claimed_today,daily_claimable_points,total_claim_days,total_claimed_points,button_text,visible}`、`data.activity.activity_title` |
 | `/user/portal/companyStore/checkTask?type=daily_login` | GET | 领取每日签到积分（**GET 不是 POST**） |
 | `/api/v1/chat/completions` | POST | 推理（SSE），需 v1 签名 |
+| `/api/v1/model-options?language=zh-CN` | GET | 网页端模型目录；需 `X-Timestamp` / `X-Nonce` / `X-SuperAgent-Device-Id` / `X-Token` 等网页端请求头 |
 
 业务接口只需 `X-Token`，**不需要签名**。
+网页端目录端点使用另一组请求头，当前适配器**尚未调用**，仅内嵌静态快照。
 
 ## 3. v1 签名（`teleagent-sign.ts`）
 
@@ -120,10 +122,11 @@ sig2     = hex(HMAC-SHA256(sig1, m2))   → X-Superagent-Signature
 
 ## 6. 适配器行为
 
-- 静态目录三档（网关**无**模型列表端点）；走共享 `createModelCatalog`：
+- 静态目录七款（网页端有 `model-options` 端点，当前适配器尚未接入）；走共享 `createModelCatalog`：
   `loadCatalog` 在 `slots()` 为空时返回 `[]`（无账号隐藏整家），`syncCatalog` 返回静态全量
-  （`listAllModels` 必须同步且冷缓存非空）。已知三档声明 `inputModalities: ['text']`、
-  `contextWindow: 100000`、`maxTokens: 16384`；未知 id 不声明模态/上下文/思考档位。
+  （`listAllModels` 必须同步且冷缓存非空）。已知七款声明 `inputModalities: ['text']`；
+  预置三档用 `contextWindow: 100000`、`maxTokens: 16384` 兜底，尝鲜款用网页返回的上下文与输出上限。
+  适配器当前不支持图片，未知 id 不声明模态/上下文/思考档位。
 - 槽制（接线层 `index.ts` 从账号池解析 `parseTeleagentCredential`，过滤停用、策略封禁、
   模型级限流窗口）；适配器按序换号重试。
 - 分类动作：
@@ -172,4 +175,4 @@ sig2     = hex(HMAC-SHA256(sig1, m2))   → X-Superagent-Signature
   `total_claim_days: 2`、`total_claimed_points: 200`、`button_text: "今日已领"`、
   `activity.activity_title: "邀请共享积分礼"`；
 - 领取动作因当日已领：`claimTeleagentDaily` 只查一次状态即回 `already-claimed`，不会重复调用领取接口；
-- 部署后验证项：Jet Hub TeleAgent 面板「导入本机已有登录」→ 余额 6200、今日已领、三档模型可对话、自动签到状态正常。
+- 部署后验证项：Jet Hub TeleAgent 面板「导入本机已有登录」→ 余额 6200、今日已领、模型选择器出现网页端七款模型、自动签到状态正常。

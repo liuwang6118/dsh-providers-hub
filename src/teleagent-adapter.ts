@@ -9,7 +9,7 @@
  *
  * ## 目录
  *
- * 静态三档 `chat-nano` / `chat-lite` / `chat-pro`（网关无模型列表端点）
+ * 使用网页端模型目录的静态快照（见 `teleagent-product.ts`），暂不拉取远端目录；
  * 共享 `createModelCatalog` 做门控 / 黑名单 / 模态三态。
  *
  * ## 多账号

@@ -997,7 +997,7 @@ id: 'autoclaw',
       } as never),
     },
     {
-      // TeleAgent（天翼 AI，2026-12）：静态三档目录，无远端端点。
+      // TeleAgent（天翼 AI，2026-12）：使用静态模型清单快照，未接远端目录。
       // ⚠️ 目录按账号门控 ⇒ slots 必须给一个槽，否则 listModels 返回空数组。
       id: 'teleagent',
       make: () => new TeleagentAdapter({

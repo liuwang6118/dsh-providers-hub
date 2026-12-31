@@ -352,11 +352,19 @@ describe('TeleAgent 适配器', () => {
     '',
   ].join('\n')
 
-  it('静态三档模型与 providerInfo', async () => {
+  it('网页端静态模型清单与 providerInfo', async () => {
     const adapter = new TeleagentAdapter({ slots: async () => [] })
     expect(adapter.providerInfo('teleagent')).toEqual({ id: 'teleagent', name: 'TeleAgent (天翼 AI)' })
     expect(adapter.listAllModels().map((m) => m.id)).toEqual(TELEAGENT_MODELS.map((m) => m.id))
-    expect(TELEAGENT_MODELS.map((m) => m.id)).toEqual(['chat-nano', 'chat-lite', 'chat-pro'])
+    expect(TELEAGENT_MODELS).toEqual([
+      { id: 'chat-pro', name: '智能', contextWindow: 100_000, maxTokens: 16_384 },
+      { id: 'chat-flagship', name: '旗舰', contextWindow: 100_000, maxTokens: 16_384 },
+      { id: 'chat-flash', name: '极速', contextWindow: 100_000, maxTokens: 16_384 },
+      { id: 'xing4.1-preview', name: 'Xing4.1-Preview', contextWindow: 1_024_000, maxTokens: 128_000 },
+      { id: 'qwen4-max', name: 'Qwen4-Max', contextWindow: 1_000_000, maxTokens: 65_536 },
+      { id: 'kimi-k3.1-pro-a', name: 'Kimi K3.1 Pro', contextWindow: 1_000_000, maxTokens: 65_536 },
+      { id: 'deepseek-v4.1-flash-1214-53zmyk', name: 'DeepSeek V4.1 Flash 1214', contextWindow: 1_000_000, maxTokens: 65_536 },
+    ])
   })
 
   it('推理：只序列化一次请求体、带签名头；40105 首号失败后换下一个号成功', async () => {

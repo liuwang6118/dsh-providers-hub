@@ -334,7 +334,7 @@
 
 ### `docs/agent-notes/providers-teleagent.md`
 
-- **TeleAgent（天翼 AI，`teleagent`，2026-12）**：v1 两轮 HMAC-SHA256 签名（JWT 第三段为密钥、`/` 与 `\n` 分隔、秒级时间戳、请求体只序列化一次）、业务接口只要 `X-Token`；静态三档 `chat-nano`/`chat-lite`/`chat-pro`，仅文本 + 工具、无图片无思考档位
+- **TeleAgent（天翼 AI，`teleagent`，2026-12）**：v1 两轮 HMAC-SHA256 签名（JWT 第三段为密钥、`/` 与 `\n` 分隔、秒级时间戳、请求体只序列化一次）、业务接口只要 `X-Token`；静态七款模型（预置 `chat-pro`/`chat-flagship`/`chat-flash`，尝鲜 `xing4.1-preview`/`qwen4-max`/`kimi-k3.1-pro-a`/`deepseek-v4.1-flash-1214-53zmyk`，2026-12-31 网页快照），适配器当前仅文本 + 工具、无图片无思考档位
 - 登录：导入本机旧连接器 `TELEAGENT_ACCESS_TOKEN`（只读、沿用设备 id）或粘贴 token / `teleai-cowork://` 深链 / 旧凭据 JSON；授权 `code` 明确不是 token；按 `account_id` 判重；写入新 ref 失败撤卡；无 refresh 端点（约 30 天过期）
 - 余额 `current_points_balance` 是字符串、`plan_display_name` 显示套餐；签到 `checkDayTask` 的 `daily_task` 映射 `CheckinStatus`，领取走 `GET checkTask?type=daily_login` 后重查确认（`precheckStatus:false` 因为 claim 自带预检）；已接自动签到与聚合（有余额即 NEVER）
 - 与旧连接器同 provider id，不能同时启用；详见笔记正文与 `tests/unit/teleagent*.spec.ts`
